@@ -14,9 +14,10 @@ namespace lob
 	class OrderBook
 	{
 	public:
-		bool add_order(const Order& order);
+		OrderResult add_order(const Order& order);
 		bool cancel_order(OrderId order_id);
-		bool replace_order(OrderId id, Price new_price, Quantity new_quantity);
+		OrderResult replace_order(OrderId id, Price new_price, Quantity new_quantity);
+		bool set_max_quantity(Quantity value);
 
 		// Disable copying: copied index iterators would still point into the original book
 		OrderBook() = default;
@@ -32,6 +33,9 @@ namespace lob
 		std::vector<Trade> trades_;
 		void match_buy(Order& incoming);
 		void match_sell(Order& incoming);
+		Quantity max_quantity_ = 1000;
+
+		RejectReason validate_order(const Order& order) const;
 
 		struct OrderLocation
 		{

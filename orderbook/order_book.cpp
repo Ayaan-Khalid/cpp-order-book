@@ -5,24 +5,19 @@
 
 namespace lob
 {
-	bool OrderBook::add_order(const Order& order)
+	OrderResult OrderBook::add_order(const Order& order)
 	{
-		// Reject duplicate order IDs
+		// Validate before matching so rejected orders leave the book and trade log unchanged.
 		if (order_index_.find(order.id) != order_index_.end())
 		{
-			return false;
+			return { false, RejectReason::DuplicateId };
 		}
 
-		// Reject orders with no quantity
-		if (order.quantity == 0)
-		{
-			return false;
-		}
+		RejectReason reason = validate_order(order);
 
-		// Only support limit and market orders for now
-		if (order.type != OrderType::Limit && order.type != OrderType::Market)
+		if (reason != RejectReason::None)
 		{
-			return false;
+			return { false, reason };
 		}
 
 		// Match using a local copy, preserving the caller's order
@@ -40,7 +35,7 @@ namespace lob
 		// If the order is fully filled or is a market order, do not store it in the book
 		if (incoming.quantity == 0 || incoming.type == OrderType::Market)
 		{
-			return true;
+			return { true, RejectReason::None };
 		}
 		
 		// Store the order in the appropriate side of the book
@@ -58,7 +53,7 @@ namespace lob
 			auto position = std::prev(level.end());
 			order_index_.emplace(incoming.id, OrderLocation{ incoming.side, incoming.price, position });
 		}
-		return true;
+		return { true, RejectReason::None };
 	}
 
 	bool OrderBook::cancel_order(OrderId order_id)
@@ -178,26 +173,67 @@ namespace lob
 	}
 
 	// Replace an existing order with a new price and quantity
-	bool OrderBook::replace_order(
+	OrderResult OrderBook::replace_order(
 		OrderId id, Price new_price, Quantity new_quantity)
 	{
-		if (new_quantity == 0)
-		{
-			return false;
-		}
-
 		auto index_it = order_index_.find(id);
 
 		if (index_it == order_index_.end())
 		{
-			return false;
+			return { false, RejectReason::UnknownOrder };
 		}
 
 		Order replacement = *index_it->second.position;
 		replacement.price = new_price;
 		replacement.quantity = new_quantity;
 
+		RejectReason reason = validate_order(replacement);
+
+		if (reason != RejectReason::None)
+		{
+			return { false, reason };
+		}
+
 		cancel_order(id);
 		return add_order(replacement);
+	}
+
+	// Validate an order's parameters and return a rejection reason if invalid
+	RejectReason OrderBook::validate_order(const Order& order) const
+	{
+		if (order.quantity == 0)
+		{
+			return RejectReason::ZeroQuantity;
+		}
+
+		if (order.quantity > max_quantity_)
+		{
+			return RejectReason::QuantityTooLarge;
+		}
+
+		if (order.side != Side::Buy && order.side != Side::Sell)
+		{
+			return RejectReason::InvalidSide;
+		}
+
+		if (order.type != OrderType::Limit
+			&& order.type != OrderType::Market)
+		{
+			return RejectReason::InvalidOrderType;
+		}
+
+		return RejectReason::None;
+	}
+
+	// Set the maximum allowed quantity for orders in the book
+	bool OrderBook::set_max_quantity(Quantity value)
+	{
+		if (value == 0)
+		{
+			return false;
+		}
+
+		max_quantity_ = value;
+		return true;
 	}
 }

@@ -121,14 +121,18 @@ int main()
                 quantity
             };
 
-            if (book.add_order(order))
+            const auto submission = book.add_order(order);
+
+            if (submission.accepted)
             {
                 std::cout << "Accepted order " << next_id << '\n';
                 ++next_id;
             }
             else
             {
-                std::cout << "Order rejected.\n";
+                std::cout << "Order rejected: "
+                    << lob::reject_reason_text(submission.reason)
+                    << '\n';
             }
         }
         else if (command == "TRADES")
@@ -240,13 +244,18 @@ int main()
                 continue;
             }
 
-            if (book.replace_order(id, price, quantity))
+            const auto replacement =
+                book.replace_order(id, price, quantity);
+
+            if (replacement.accepted)
             {
                 std::cout << "Replaced order " << id << '\n';
             }
             else
             {
-                std::cout << "Replacement rejected: order not found.\n";
+                std::cout << "Replacement rejected: "
+                    << lob::reject_reason_text(replacement.reason)
+                    << '\n';
             }
         }
         else

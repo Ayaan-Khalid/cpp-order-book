@@ -34,4 +34,37 @@ namespace lob
 		Price price;
 		Quantity quantity;
 	};
+
+	enum class RejectReason : std::uint8_t
+	{
+		None,
+		DuplicateId,
+		ZeroQuantity,
+		QuantityTooLarge,
+		InvalidSide,
+		InvalidOrderType,
+		UnknownOrder
+	};
+
+	struct OrderResult
+	{
+		bool accepted;
+		RejectReason reason;
+	};
+
+	inline const char* reject_reason_text(RejectReason reason)
+	{
+		switch (reason)
+		{
+		case RejectReason::None: return "Accepted";
+		case RejectReason::DuplicateId: return "Duplicate order ID";
+		case RejectReason::ZeroQuantity: return "Quantity must be positive";
+		case RejectReason::QuantityTooLarge: return "Quantity exceeds maximum";
+		case RejectReason::InvalidSide: return "Invalid order side";
+		case RejectReason::InvalidOrderType: return "Invalid order type";
+		case RejectReason::UnknownOrder: return "Order not found";
+		}
+
+		return "Unknown rejection reason";
+	}
 }
