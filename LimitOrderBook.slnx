@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="orderbook/orderbook.vcxproj" Id="352f3f0b-0e26-4eb2-a663-286e7e8640c9" />
+</Solution>

@@ -1,0 +1,1008 @@
+#include "order_book.hpp"
+
+#include <cstdint>
+#include <exception>
+#include <initializer_list>
+#include <iostream>
+#include <iterator>
+#include <stdexcept>
+
+namespace lob
+{
+    // Test-only access. These functions return const references so the tests
+    // can inspect the book without changing its containers.
+    struct OrderBookTestAccess
+    {
+        static const auto& bids(const OrderBook& book)
+        {
+            return book.bids_;
+        }
+
+        static const auto& asks(const OrderBook& book)
+        {
+            return book.asks_;
+        }
+
+        static const auto& index(const OrderBook& book)
+        {
+            return book.order_index_;
+        }
+    };
+}
+
+namespace
+{
+    using Access = lob::OrderBookTestAccess;
+
+    void check(bool condition, const char* message)
+    {
+        if (!condition)
+        {
+            throw std::runtime_error(message);
+        }
+    }
+
+    lob::Order limit(lob::OrderId id, lob::Side side,
+                     lob::Price price, lob::Quantity quantity = 100)
+    {
+        return lob::Order{id, side, lob::OrderType::Limit, price, quantity};
+    }
+
+    void check_empty(const lob::OrderBook& book)
+    {
+        check(Access::bids(book).empty(), "Bid levels should be empty");
+        check(Access::asks(book).empty(), "Ask levels should be empty");
+        check(Access::index(book).empty(), "Order index should be empty");
+    }
+
+    void test_buy_add_and_cancel()
+    {
+        lob::OrderBook book;
+        auto order = limit(1, lob::Side::Buy, 10150);
+        check(book.add_order(order), "Buy should be accepted");
+
+        // The book must own its own copy of the order.
+        order.quantity = 7;
+        const auto& stored = Access::bids(book).at(10150).front();
+        check(stored.id == 1, "Stored ID is wrong");
+        check(stored.side == lob::Side::Buy, "Stored side is wrong");
+        check(stored.type == lob::OrderType::Limit, "Stored type is wrong");
+        check(stored.price == 10150, "Stored price is wrong");
+        check(stored.quantity == 100, "Book should own a separate order copy");
+        check(Access::asks(book).empty(), "Buy must not create an ask level");
+        check(Access::index(book).size() == 1, "Index should contain one order");
+
+        check(book.cancel_order(1), "Existing buy should cancel");
+        check(!book.cancel_order(1), "Repeated cancellation should fail");
+        check_empty(book);
+    }
+
+    void test_sell_add_and_cancel()
+    {
+        lob::OrderBook book;
+        check(book.add_order(limit(2, lob::Side::Sell, 10200, 75)),
+              "Sell should be accepted");
+        const auto& stored = Access::asks(book).at(10200).front();
+        check(stored.id == 2 && stored.quantity == 75,
+              "Sell order contents are wrong");
+        check(Access::bids(book).empty(), "Sell must not create a bid level");
+        check(book.cancel_order(2), "Existing sell should cancel");
+        check_empty(book);
+    }
+
+    void test_duplicate_id()
+    {
+        lob::OrderBook book;
+        check(book.add_order(limit(1, lob::Side::Buy, 100)), "Setup failed");
+        check(!book.add_order(limit(1, lob::Side::Buy, 99)),
+              "Duplicate ID on the same side should fail");
+        check(!book.add_order(limit(1, lob::Side::Sell, 110)),
+              "Duplicate ID on the opposite side should fail");
+        check(Access::index(book).size() == 1, "Duplicate changed the index");
+        check(Access::bids(book).size() == 1, "Duplicate created a price level");
+        check(Access::asks(book).empty(), "Rejected duplicate created an ask");
+        check(Access::bids(book).at(100).size() == 1,
+              "Duplicate changed the original order list");
+        check(book.cancel_order(1), "Original order should still cancel");
+        check_empty(book);
+    }
+
+    void test_zero_quantity()
+    {
+        lob::OrderBook book;
+        check(!book.add_order(limit(1, lob::Side::Buy, 100, 0)),
+              "Zero-quantity buy should fail");
+        check(!book.add_order(limit(2, lob::Side::Sell, 110, 0)),
+              "Zero-quantity sell should fail");
+        check_empty(book);
+        check(book.add_order(limit(1, lob::Side::Buy, 100)),
+              "Rejected input must not reserve its ID");
+    }
+
+    void test_market_orders_empty_book()
+    {
+        lob::OrderBook book;
+        check(book.add_order(lob::Order{
+                  1, lob::Side::Buy, lob::OrderType::Market, 0, 100}),
+              "Market buy should be accepted even with no sellers");
+        check_empty(book);
+        check(book.add_order(lob::Order{
+                  2, lob::Side::Sell, lob::OrderType::Market, 0, 100}),
+              "Market sell should be accepted even with no buyers");
+        check(book.trades().empty(), "Empty-book market orders cannot produce trades");
+        check(!book.cancel_order(1) && !book.cancel_order(2),
+              "Unfilled market orders must not remain active");
+        check_empty(book);
+    }
+
+    void test_unknown_cancel()
+    {
+        lob::OrderBook book;
+        check(!book.cancel_order(999), "Unknown ID in empty book should fail");
+        check_empty(book);
+        check(book.add_order(limit(1, lob::Side::Buy, 100)), "Setup failed");
+        check(!book.cancel_order(999), "Unknown ID in populated book should fail");
+        check(Access::index(book).size() == 1,
+              "Unknown cancellation changed the index");
+        check(book.cancel_order(1), "Unknown cancellation damaged existing order");
+        check_empty(book);
+    }
+
+    void test_cancel_middle_buy()
+    {
+        lob::OrderBook book;
+        check(book.add_order(limit(1, lob::Side::Buy, 100)), "Setup failed");
+        check(book.add_order(limit(2, lob::Side::Buy, 100)), "Setup failed");
+        check(book.add_order(limit(3, lob::Side::Buy, 100)), "Setup failed");
+        check(book.cancel_order(2), "Middle buy should cancel");
+        const auto& orders = Access::bids(book).at(100);
+        check(orders.size() == 2, "Exactly two buys should remain");
+        check(orders.front().id == 1 && orders.back().id == 3,
+              "Cancellation changed the remaining buy order sequence");
+        check(Access::index(book).size() == 2, "Cancelled ID remains indexed");
+        check(book.cancel_order(1), "First buy should still cancel");
+        check(Access::bids(book).at(100).front().id == 3,
+              "Last buy should remain at its price level");
+        check(book.cancel_order(3), "Last buy should still cancel");
+        check_empty(book);
+    }
+
+    void test_cancel_middle_sell()
+    {
+        lob::OrderBook book;
+        check(book.add_order(limit(1, lob::Side::Sell, 110)), "Setup failed");
+        check(book.add_order(limit(2, lob::Side::Sell, 110)), "Setup failed");
+        check(book.add_order(limit(3, lob::Side::Sell, 110)), "Setup failed");
+        check(book.cancel_order(2), "Middle sell should cancel");
+        const auto& orders = Access::asks(book).at(110);
+        check(orders.size() == 2, "Exactly two sells should remain");
+        check(orders.front().id == 1 && orders.back().id == 3,
+              "Cancellation changed the remaining sell order sequence");
+        check(book.cancel_order(3), "Last sell should still cancel");
+        check(book.cancel_order(1), "First sell should still cancel");
+        check_empty(book);
+    }
+
+    void test_price_order_and_fifo()
+    {
+        lob::OrderBook book;
+        check(book.add_order(limit(1, lob::Side::Buy, 100)), "Setup failed");
+        check(book.add_order(limit(2, lob::Side::Buy, 102)), "Setup failed");
+        check(book.add_order(limit(3, lob::Side::Buy, 101)), "Setup failed");
+        check(book.add_order(limit(4, lob::Side::Buy, 101)), "Setup failed");
+        check(book.add_order(limit(5, lob::Side::Sell, 110)), "Setup failed");
+        check(book.add_order(limit(6, lob::Side::Sell, 108)), "Setup failed");
+        check(book.add_order(limit(7, lob::Side::Sell, 109)), "Setup failed");
+        check(book.add_order(limit(8, lob::Side::Sell, 109)), "Setup failed");
+
+        const auto& bids = Access::bids(book);
+        const auto& asks = Access::asks(book);
+        check(bids.size() == 3 && asks.size() == 3, "Wrong price level count");
+        auto bid = bids.begin();
+        check(bid->first == 102, "Highest bid should come first");
+        ++bid;
+        check(bid->first == 101, "Middle bid price is wrong");
+        ++bid;
+        check(bid->first == 100, "Lowest bid should come last");
+        auto ask = asks.begin();
+        check(ask->first == 108, "Lowest ask should come first");
+        ++ask;
+        check(ask->first == 109, "Middle ask price is wrong");
+        ++ask;
+        check(ask->first == 110, "Highest ask should come last");
+
+        const auto& buy_queue = bids.at(101);
+        check(buy_queue.size() == 2, "Buy queue should have two orders");
+        check(buy_queue.front().id == 3 && buy_queue.back().id == 4,
+              "Buys at the same price must preserve arrival order");
+        const auto& sell_queue = asks.at(109);
+        check(sell_queue.size() == 2, "Sell queue should have two orders");
+        check(sell_queue.front().id == 7 && sell_queue.back().id == 8,
+              "Sells at the same price must preserve arrival order");
+    }
+
+    void test_remove_price_level()
+    {
+        lob::OrderBook book;
+        check(book.add_order(limit(1, lob::Side::Buy, 100)), "Setup failed");
+        check(book.add_order(limit(2, lob::Side::Buy, 101)), "Setup failed");
+        check(book.add_order(limit(3, lob::Side::Sell, 110)), "Setup failed");
+        check(book.add_order(limit(4, lob::Side::Sell, 111)), "Setup failed");
+        check(book.cancel_order(2), "Best bid should cancel");
+        check(book.cancel_order(3), "Best ask should cancel");
+        check(Access::bids(book).count(101) == 0, "Empty bid level remains");
+        check(Access::asks(book).count(110) == 0, "Empty ask level remains");
+        check(Access::bids(book).size() == 1, "Unrelated bid level was removed");
+        check(Access::asks(book).size() == 1, "Unrelated ask level was removed");
+        check(Access::bids(book).begin()->first == 100, "Wrong remaining best bid");
+        check(Access::asks(book).begin()->first == 111, "Wrong remaining best ask");
+        check(book.cancel_order(1), "Remaining buy should cancel");
+        check(book.cancel_order(4), "Remaining sell should cancel");
+        check_empty(book);
+    }
+
+    void test_reuse_id_and_price_level()
+    {
+        lob::OrderBook book;
+        check(book.add_order(limit(1, lob::Side::Buy, 100)), "Setup failed");
+        check(book.cancel_order(1), "Initial cancel failed");
+        check(book.add_order(limit(1, lob::Side::Buy, 100)),
+              "Cancelled ID and removed price level should be reusable");
+        check(book.cancel_order(1), "Re-added order should cancel");
+        check(book.add_order(limit(1, lob::Side::Sell, 110)),
+              "Cancelled ID should be reusable on the opposite side");
+        check(book.cancel_order(1), "Reused ID on opposite side should cancel");
+        check_empty(book);
+    }
+
+    void test_index_locations()
+    {
+        lob::OrderBook book;
+        check(book.add_order(limit(1, lob::Side::Buy, 100)), "Setup failed");
+        check(book.add_order(limit(2, lob::Side::Buy, 100)), "Setup failed");
+        check(book.add_order(limit(3, lob::Side::Sell, 110)), "Setup failed");
+        const auto& index = Access::index(book);
+        check(index.size() == 3, "All orders must be indexed");
+        const auto& first = index.at(1);
+        const auto& second = index.at(2);
+        const auto& third = index.at(3);
+        check(first.side == lob::Side::Buy && first.price == 100,
+              "First buy location has wrong side or price");
+        check(second.side == lob::Side::Buy && second.price == 100,
+              "Second buy location has wrong side or price");
+        check(third.side == lob::Side::Sell && third.price == 110,
+              "Sell location has wrong side or price");
+        const auto& buys = Access::bids(book).at(100);
+        const auto& sells = Access::asks(book).at(110);
+        check(first.position == buys.begin(), "First buy iterator is wrong");
+        check(second.position == std::next(buys.begin()),
+              "Second buy iterator is wrong");
+        check(third.position == sells.begin(), "Sell iterator is wrong");
+    }
+    // The Day 4 scenarios run twice: once with an incoming buy and once
+    // with an incoming sell. Trade IDs must always be buy ID, then sell ID.
+    lob::Side opposite(lob::Side side)
+    {
+        return side == lob::Side::Buy ? lob::Side::Sell : lob::Side::Buy;
+    }
+
+    const lob::Order& stored_order(const lob::OrderBook& book, lob::OrderId id)
+    {
+        return *Access::index(book).at(id).position;
+    }
+
+    void check_trade(const lob::Trade& trade, lob::Side incoming_side,
+                     lob::OrderId incoming_id, lob::OrderId resting_id,
+                     lob::Price price, lob::Quantity quantity)
+    {
+        const auto buy_id = incoming_side == lob::Side::Buy ? incoming_id : resting_id;
+        const auto sell_id = incoming_side == lob::Side::Sell ? incoming_id : resting_id;
+        check(trade.buy_id == buy_id, "Trade has wrong buy ID");
+        check(trade.sell_id == sell_id, "Trade has wrong sell ID");
+        check(trade.price == price, "Trade has wrong execution price");
+        check(trade.quantity == quantity, "Trade has wrong quantity");
+    }
+
+    void test_non_crossing_orders()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price incoming_price = side == lob::Side::Buy ? 99 : 101;
+            check(book.add_order(limit(1, opposite(side), 100)), "Setup failed");
+            check(book.add_order(limit(2, side, incoming_price)), "Order should be accepted");
+            check(book.trades().empty(), "Non-crossing orders must not trade");
+            check(Access::bids(book).size() == 1 && Access::asks(book).size() == 1,
+                  "Non-crossing orders should remain on both sides");
+            check(Access::index(book).size() == 2, "Both orders should be indexed");
+            check(book.cancel_order(1) && book.cancel_order(2), "Both orders should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_exact_fill_and_filled_id_reuse()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.add_order(limit(1, opposite(side), 100, 40)), "Setup failed");
+            check(book.add_order(limit(2, side, 100, 40)), "Crossing order should be accepted");
+            check(book.trades().size() == 1, "Exact fill should create one trade");
+            check_trade(book.trades().at(0), side, 2, 1, 100, 40);
+            check_empty(book);
+            check(!book.cancel_order(1) && !book.cancel_order(2),
+                  "Fully filled IDs must not remain active");
+
+            // This book only requires IDs to be unique among active orders.
+            check(book.add_order(limit(1, opposite(side), 100, 10)),
+                  "Fully filled resting ID should be reusable");
+            check(book.add_order(limit(2, side, 100, 10)),
+                  "Fully filled incoming ID should be reusable");
+            check(book.trades().size() == 2, "Trade history should accumulate");
+            check_trade(book.trades().at(1), side, 2, 1, 100, 10);
+            check_empty(book);
+        }
+    }
+
+    void test_execution_at_resting_price()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price incoming_price = side == lob::Side::Buy ? 105 : 95;
+            check(book.add_order(limit(1, opposite(side), 100, 40)), "Setup failed");
+            check(book.add_order(limit(2, side, incoming_price, 40)), "Crossing order failed");
+            check(book.trades().size() == 1, "Expected one trade");
+            check_trade(book.trades().at(0), side, 2, 1, 100, 40);
+            check_empty(book);
+        }
+    }
+
+    void test_partial_resting_order()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.add_order(limit(1, opposite(side), 100, 100)), "Setup failed");
+            check(book.add_order(limit(2, side, 100, 40)), "Crossing order failed");
+            check(book.trades().size() == 1, "Expected one trade");
+            check_trade(book.trades().at(0), side, 2, 1, 100, 40);
+            check(Access::index(book).size() == 1, "Only resting remainder should be indexed");
+            check(stored_order(book, 1).quantity == 60, "Resting quantity should be 60");
+            check(!book.cancel_order(2), "Filled incoming order must not rest");
+            check(book.cancel_order(1), "Partially filled resting order should cancel");
+            check_empty(book);
+            check(book.trades().size() == 1, "Cancellation must not erase trade history");
+        }
+    }
+
+    void test_incoming_remainder_and_caller_copy()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price incoming_price = side == lob::Side::Buy ? 105 : 95;
+            check(book.add_order(limit(1, opposite(side), 100, 40)), "Setup failed");
+            const auto incoming = limit(2, side, incoming_price, 100);
+            check(book.add_order(incoming), "Partially filled incoming order should be accepted");
+            check(incoming.quantity == 100 && incoming.price == incoming_price,
+                  "Matching must not modify the caller's order");
+            check(book.trades().size() == 1, "Expected one trade");
+            check_trade(book.trades().at(0), side, 2, 1, 100, 40);
+            check(Access::index(book).size() == 1, "Only incoming remainder should be indexed");
+            const auto& remaining = stored_order(book, 2);
+            check(remaining.quantity == 60, "Store only unfilled incoming quantity");
+            check(remaining.price == incoming_price && remaining.side == side,
+                  "Remainder should rest on its original side at its limit price");
+            check(Access::index(book).at(2).price == incoming_price,
+                  "Remainder index should use its limit price");
+            if (side == lob::Side::Buy)
+            {
+                check(Access::asks(book).empty(), "Filled ask level should be removed");
+                check(Access::bids(book).at(incoming_price).front().id == 2,
+                      "Buy remainder stored at wrong level");
+            }
+            else
+            {
+                check(Access::bids(book).empty(), "Filled bid level should be removed");
+                check(Access::asks(book).at(incoming_price).front().id == 2,
+                      "Sell remainder stored at wrong level");
+            }
+            check(!book.cancel_order(1), "Filled resting order must leave the index");
+            check(book.cancel_order(2), "Incoming remainder should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_matching_price_priority()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price best = side == lob::Side::Buy ? 101 : 102;
+            const lob::Price middle = side == lob::Side::Buy ? 102 : 101;
+            const lob::Price worst = side == lob::Side::Buy ? 103 : 100;
+            // Worse price arrives first: price priority must beat arrival time.
+            check(book.add_order(limit(1, opposite(side), worst, 30)), "Setup failed");
+            check(book.add_order(limit(2, opposite(side), best, 20)), "Setup failed");
+            check(book.add_order(limit(3, opposite(side), middle, 30)), "Setup failed");
+            check(book.add_order(limit(4, side, worst, 75)), "Crossing order failed");
+            check(book.trades().size() == 3, "Should sweep three price levels");
+            check_trade(book.trades().at(0), side, 4, 2, best, 20);
+            check_trade(book.trades().at(1), side, 4, 3, middle, 30);
+            check_trade(book.trades().at(2), side, 4, 1, worst, 25);
+            check(Access::index(book).size() == 1, "Only final resting remainder should remain");
+            check(stored_order(book, 1).quantity == 5, "Final resting quantity should be 5");
+            check(book.cancel_order(1), "Final resting remainder should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_matching_time_priority()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            // IDs deliberately differ from arrival order.
+            check(book.add_order(limit(30, opposite(side), 100, 20)), "Setup failed");
+            check(book.add_order(limit(10, opposite(side), 100, 30)), "Setup failed");
+            check(book.add_order(limit(20, opposite(side), 100, 40)), "Setup failed");
+            check(book.add_order(limit(99, side, 100, 60)), "Crossing order failed");
+            check(book.trades().size() == 3, "Should trade with three resting orders");
+            check_trade(book.trades().at(0), side, 99, 30, 100, 20);
+            check_trade(book.trades().at(1), side, 99, 10, 100, 30);
+            check_trade(book.trades().at(2), side, 99, 20, 100, 10);
+            check(Access::index(book).size() == 1, "Only last resting order should remain");
+            check(stored_order(book, 20).quantity == 30, "Wrong final resting quantity");
+            check(book.cancel_order(20), "Final resting order should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_partial_fill_keeps_priority_and_history()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.add_order(limit(1, opposite(side), 100, 100)), "Setup failed");
+            check(book.add_order(limit(2, opposite(side), 100, 100)), "Setup failed");
+            check(book.add_order(limit(3, side, 100, 40)), "First crossing order failed");
+            check(stored_order(book, 1).quantity == 60, "First order should retain 60");
+            check(book.add_order(limit(4, side, 100, 80)), "Second crossing order failed");
+            check(book.trades().size() == 3, "History must keep trades from both incoming orders");
+            check_trade(book.trades().at(0), side, 3, 1, 100, 40);
+            check_trade(book.trades().at(1), side, 4, 1, 100, 60);
+            check_trade(book.trades().at(2), side, 4, 2, 100, 20);
+            check(Access::index(book).size() == 1, "Only second resting order should remain");
+            check(stored_order(book, 2).quantity == 80, "Second order should retain 80");
+            check(book.cancel_order(2), "Remaining order should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_stop_at_limit_price()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price acceptable = side == lob::Side::Buy ? 101 : 102;
+            const lob::Price limit_price = side == lob::Side::Buy ? 102 : 101;
+            const lob::Price unacceptable = side == lob::Side::Buy ? 103 : 100;
+            check(book.add_order(limit(1, opposite(side), acceptable, 40)), "Setup failed");
+            check(book.add_order(limit(2, opposite(side), unacceptable, 100)), "Setup failed");
+            check(book.add_order(limit(3, side, limit_price, 100)), "Incoming order failed");
+            check(book.trades().size() == 1, "Must stop before an unacceptable price");
+            check_trade(book.trades().at(0), side, 3, 1, acceptable, 40);
+            check(Access::index(book).size() == 2, "Both non-crossing remainders should remain");
+            check(stored_order(book, 2).quantity == 100, "Unacceptable resting order was modified");
+            check(stored_order(book, 3).quantity == 60, "Incoming remainder should be 60");
+            check(book.cancel_order(2) && book.cancel_order(3), "Remaining orders should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_opposite_side_exhausted()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price best = side == lob::Side::Buy ? 100 : 102;
+            const lob::Price incoming_price = side == lob::Side::Buy ? 102 : 100;
+            check(book.add_order(limit(1, opposite(side), best, 20)), "Setup failed");
+            check(book.add_order(limit(2, opposite(side), 101, 30)), "Setup failed");
+            check(book.add_order(limit(3, side, incoming_price, 100)), "Incoming order failed");
+            check(book.trades().size() == 2, "Should fill both resting orders");
+            check_trade(book.trades().at(0), side, 3, 1, best, 20);
+            check_trade(book.trades().at(1), side, 3, 2, 101, 30);
+            check(Access::index(book).size() == 1, "Only incoming remainder should be active");
+            check(stored_order(book, 3).quantity == 50, "Incoming remainder should be 50");
+            if (side == lob::Side::Buy)
+            {
+                check(Access::asks(book).empty(), "All ask levels should be removed");
+            }
+            else
+            {
+                check(Access::bids(book).empty(), "All bid levels should be removed");
+            }
+            check(book.cancel_order(3), "Remaining incoming order should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_rejections_before_matching()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            // Establish existing history to catch accidental clearing on rejection.
+            check(book.add_order(limit(10, opposite(side), 100, 10)), "Setup failed");
+            check(book.add_order(limit(11, side, 100, 10)), "Setup failed");
+            check(book.trades().size() == 1, "Setup trade is missing");
+            check(book.add_order(limit(1, opposite(side), 100, 100)), "Setup failed");
+            const lob::Price crossing_price = side == lob::Side::Buy ? 101 : 99;
+            check(!book.add_order(limit(1, side, crossing_price, 50)),
+                  "Duplicate ID must be rejected before matching");
+            check(!book.add_order(limit(2, side, crossing_price, 0)),
+                  "Zero quantity must be rejected before matching");
+            check(!book.add_order(lob::Order{
+                      3, side, static_cast<lob::OrderType>(255), crossing_price, 50}),
+                  "Unsupported order type must be rejected before matching");
+            check(!book.cancel_order(999), "Unknown cancellation should fail");
+            check(book.trades().size() == 1, "Rejected commands changed trade history");
+            check_trade(book.trades().at(0), side, 11, 10, 100, 10);
+            check(Access::index(book).size() == 1, "Rejected commands changed active IDs");
+            check(stored_order(book, 1).quantity == 100, "Rejected order consumed liquidity");
+            check(book.cancel_order(1), "Original resting order should still cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_remainder_can_trade_later()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price remainder_price = side == lob::Side::Buy ? 101 : 99;
+            check(book.add_order(limit(1, opposite(side), 100, 40)), "Setup failed");
+            check(book.add_order(limit(2, side, remainder_price, 100)), "Incoming order failed");
+            check(book.add_order(limit(3, opposite(side), remainder_price, 20)),
+                  "Later order should trade with the remainder");
+            check(book.trades().size() == 2, "Expected two trades across successive submissions");
+            check_trade(book.trades().at(0), side, 2, 1, 100, 40);
+            check_trade(book.trades().at(1), opposite(side), 3, 2, remainder_price, 20);
+            check(Access::index(book).size() == 1, "Only twice-partially-filled order should remain");
+            check(stored_order(book, 2).quantity == 40, "Final remainder should be 40");
+            check(book.cancel_order(2), "Twice-partially-filled order should cancel");
+            check_empty(book);
+        }
+    }
+    void test_market_exact_fill_ignores_price()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.add_order(limit(1, opposite(side), 100, 40)), "Setup failed");
+            // Deliberately use a price that would not cross as a limit order.
+            const lob::Price ignored_price = side == lob::Side::Buy ? 0 : 1000;
+            const lob::Order incoming{
+                2, side, lob::OrderType::Market, ignored_price, 40
+            };
+            check(book.add_order(incoming), "Market order should be accepted");
+            check(book.trades().size() == 1, "Expected one market trade");
+            check_trade(book.trades().at(0), side, 2, 1, 100, 40);
+            check(incoming.quantity == 40 && incoming.price == ignored_price,
+                  "Market matching must preserve the caller's order");
+            check_empty(book);
+        }
+    }
+
+    void test_market_partial_resting_order()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.add_order(limit(1, opposite(side), 100, 100)), "Setup failed");
+            check(book.add_order(lob::Order{
+                      2, side, lob::OrderType::Market, 0, 40}),
+                  "Market order should be accepted");
+            check(book.trades().size() == 1, "Expected one trade");
+            check_trade(book.trades().at(0), side, 2, 1, 100, 40);
+            check(Access::index(book).size() == 1, "Only resting remainder should be indexed");
+            check(stored_order(book, 1).quantity == 60, "Resting remainder should be 60");
+            check(!book.cancel_order(2), "Filled market order must not remain active");
+            check(book.cancel_order(1), "Resting remainder should remain cancellable");
+            check_empty(book);
+        }
+    }
+
+    void test_market_price_and_time_priority()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price best = side == lob::Side::Buy ? 100 : 102;
+            const lob::Price worse = side == lob::Side::Buy ? 102 : 100;
+            // Worse price arrives first; IDs do not represent arrival order.
+            check(book.add_order(limit(10, opposite(side), worse, 40)), "Setup failed");
+            check(book.add_order(limit(30, opposite(side), best, 20)), "Setup failed");
+            check(book.add_order(limit(20, opposite(side), best, 30)), "Setup failed");
+            check(book.add_order(lob::Order{
+                      99, side, lob::OrderType::Market, 0, 75}),
+                  "Market order should sweep resting orders");
+            check(book.trades().size() == 3, "Expected three trades across two levels");
+            check_trade(book.trades().at(0), side, 99, 30, best, 20);
+            check_trade(book.trades().at(1), side, 99, 20, best, 30);
+            check_trade(book.trades().at(2), side, 99, 10, worse, 25);
+            check(Access::index(book).size() == 1, "Only final resting order should remain");
+            check(stored_order(book, 10).quantity == 15, "Final resting remainder should be 15");
+            check(book.cancel_order(10), "Final resting remainder should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_market_discards_unfilled_quantity()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price best = side == lob::Side::Buy ? 100 : 102;
+            check(book.add_order(limit(1, opposite(side), best, 20)), "Setup failed");
+            check(book.add_order(limit(2, opposite(side), 101, 30)), "Setup failed");
+            check(book.add_order(lob::Order{
+                      3, side, lob::OrderType::Market, 0, 100}),
+                  "Partially filled market order should be accepted");
+            check(book.trades().size() == 2, "Available liquidity should create two trades");
+            check_trade(book.trades().at(0), side, 3, 1, best, 20);
+            check_trade(book.trades().at(1), side, 3, 2, 101, 30);
+            check_empty(book);
+            check(!book.cancel_order(3), "Unfilled market remainder must not be active");
+
+            check(book.add_order(limit(4, opposite(side), 100, 50)), "Later order failed");
+            check(book.trades().size() == 2,
+                  "Discarded market remainder must not trade with future orders");
+            check(stored_order(book, 4).quantity == 50, "Later order should remain untouched");
+            check(book.cancel_order(4), "Later order should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_market_preserves_same_side_orders()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price same_side_price = side == lob::Side::Buy ? 90 : 110;
+            check(book.add_order(limit(1, side, same_side_price, 100)), "Setup failed");
+            check(book.add_order(limit(2, opposite(side), 100, 40)), "Setup failed");
+            check(book.add_order(lob::Order{
+                      3, side, lob::OrderType::Market, 0, 100}),
+                  "Market order should be accepted");
+            check(book.trades().size() == 1, "Market order must trade only with opposite side");
+            check_trade(book.trades().at(0), side, 3, 2, 100, 40);
+            check(Access::index(book).size() == 1, "Only original same-side order should remain");
+            check(stored_order(book, 1).quantity == 100,
+                  "Market order must not consume or merge into same-side orders");
+            check(book.cancel_order(1), "Original same-side order should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_invalid_market_orders_and_id_reuse()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.add_order(limit(1, opposite(side), 100, 100)), "Setup failed");
+            check(!book.add_order(lob::Order{
+                      1, side, lob::OrderType::Market, 0, 50}),
+                  "Duplicate market ID must be rejected before matching");
+            check(!book.add_order(lob::Order{
+                      2, side, lob::OrderType::Market, 0, 0}),
+                  "Zero-quantity market order must be rejected");
+            check(book.trades().empty(), "Rejected market orders must not trade");
+            check(Access::index(book).size() == 1, "Rejected markets changed the index");
+            check(stored_order(book, 1).quantity == 100, "Rejected markets consumed liquidity");
+
+            check(book.add_order(lob::Order{
+                      2, side, lob::OrderType::Market, 0, 100}),
+                  "Rejected market ID should be available for a valid order");
+            check(book.trades().size() == 1, "Valid retry should produce a trade");
+            check_trade(book.trades().at(0), side, 2, 1, 100, 100);
+            check_empty(book);
+
+            check(book.add_order(lob::Order{
+                      2, side, lob::OrderType::Market, 0, 50}),
+                  "Filled market ID should be reusable under active-ID uniqueness");
+            check(book.trades().size() == 1, "Empty-book retry must not add a trade");
+            check_empty(book);
+        }
+    }
+    void test_replace_unknown_order()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(!book.replace_order(999, 100, 50), "Unknown ID in empty book should fail");
+            check_empty(book);
+            check(book.add_order(limit(1, side, 100, 100)), "Setup failed");
+            check(!book.replace_order(999, 101, 50), "Unknown ID in populated book should fail");
+            check(Access::index(book).size() == 1, "Unknown replacement changed active IDs");
+            const auto& original = stored_order(book, 1);
+            check(original.price == 100 && original.quantity == 100 && original.side == side,
+                  "Unknown replacement changed an existing order");
+            check(book.trades().empty(), "Unknown replacement must not create trades");
+            check(book.cancel_order(1), "Original order should still cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_replace_zero_preserves_original()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price crossing_price = side == lob::Side::Buy ? 110 : 90;
+            check(book.add_order(limit(1, side, 100, 100)), "Setup failed");
+            check(book.add_order(limit(2, side, 100, 50)), "Setup failed");
+            check(book.add_order(limit(3, opposite(side), crossing_price, 40)), "Setup failed");
+            check(!book.replace_order(1, crossing_price, 0),
+                  "Zero-quantity replacement must fail before cancelling");
+            check(Access::index(book).size() == 3, "Rejected replacement changed active IDs");
+            check(stored_order(book, 1).price == 100 && stored_order(book, 1).quantity == 100,
+                  "Rejected replacement must preserve original price and quantity");
+            if (side == lob::Side::Buy)
+            {
+                const auto& queue = Access::bids(book).at(100);
+                check(queue.front().id == 1 && queue.back().id == 2,
+                      "Rejected replacement must preserve buy priority");
+            }
+            else
+            {
+                const auto& queue = Access::asks(book).at(100);
+                check(queue.front().id == 1 && queue.back().id == 2,
+                      "Rejected replacement must preserve sell priority");
+            }
+            check(book.trades().empty(), "Rejected replacement must not trade");
+            check(book.cancel_order(1) && book.cancel_order(2) && book.cancel_order(3),
+                  "Original orders should remain cancellable");
+            check_empty(book);
+        }
+    }
+
+    void test_replace_quantity_loses_priority()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.add_order(limit(1, side, 100, 100)), "Setup failed");
+            check(book.add_order(limit(2, side, 100, 100)), "Setup failed");
+            check(book.replace_order(1, 100, 20), "Quantity replacement should succeed");
+            check(stored_order(book, 1).quantity == 20, "Replacement quantity should be 20");
+            check(book.add_order(lob::Order{
+                      3, opposite(side), lob::OrderType::Market, 0, 110}),
+                  "Market order should consume the updated queue");
+            check(book.trades().size() == 2, "Expected two trades");
+            check_trade(book.trades().at(0), opposite(side), 3, 2, 100, 100);
+            check_trade(book.trades().at(1), opposite(side), 3, 1, 100, 10);
+            check(stored_order(book, 1).quantity == 10, "Replaced order should retain 10");
+            check(Access::index(book).size() == 1, "Only replacement remainder should remain");
+            check(book.cancel_order(1), "Replacement remainder should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_replace_unchanged_terms_loses_priority()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.add_order(limit(1, side, 100, 100)), "Setup failed");
+            check(book.add_order(limit(2, side, 100, 100)), "Setup failed");
+            check(book.replace_order(1, 100, 100), "Replacement with identical terms should succeed");
+            if (side == lob::Side::Buy)
+            {
+                const auto& queue = Access::bids(book).at(100);
+                check(queue.size() == 2 && queue.front().id == 2 && queue.back().id == 1,
+                      "Every accepted replacement must reset buy priority");
+            }
+            else
+            {
+                const auto& queue = Access::asks(book).at(100);
+                check(queue.size() == 2 && queue.front().id == 2 && queue.back().id == 1,
+                      "Every accepted replacement must reset sell priority");
+            }
+            check(Access::index(book).size() == 2, "Replacement must not duplicate an ID");
+            check(book.trades().empty(), "Same-side replacement should not trade");
+            check(book.cancel_order(1) && book.cancel_order(2), "Both orders should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_replace_price_moves_level()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price old_price = side == lob::Side::Buy ? 90 : 110;
+            const lob::Price new_price = side == lob::Side::Buy ? 95 : 105;
+            check(book.add_order(limit(1, side, old_price, 100)), "Setup failed");
+            check(book.add_order(limit(2, side, new_price, 50)), "Setup failed");
+            check(book.replace_order(1, new_price, 60), "Price replacement should succeed");
+            const auto& replacement = stored_order(book, 1);
+            check(replacement.id == 1 && replacement.side == side,
+                  "Replacement must preserve ID and side");
+            check(replacement.type == lob::OrderType::Limit,
+                  "Resting replacement must remain a limit order");
+            check(replacement.price == new_price && replacement.quantity == 60,
+                  "Replacement price or quantity is wrong");
+            check(Access::index(book).at(1).price == new_price, "Index still has old price");
+            if (side == lob::Side::Buy)
+            {
+                check(Access::bids(book).count(old_price) == 0, "Empty old bid level remains");
+                const auto& queue = Access::bids(book).at(new_price);
+                check(queue.size() == 2 && queue.front().id == 2 && queue.back().id == 1,
+                      "Replacement should join the back of the destination bid level");
+            }
+            else
+            {
+                check(Access::asks(book).count(old_price) == 0, "Empty old ask level remains");
+                const auto& queue = Access::asks(book).at(new_price);
+                check(queue.size() == 2 && queue.front().id == 2 && queue.back().id == 1,
+                      "Replacement should join the back of the destination ask level");
+            }
+            check(Access::index(book).size() == 2, "Replacement should keep two active IDs");
+            check(book.trades().empty(), "Non-crossing replacement should not trade");
+            check(book.cancel_order(1) && book.cancel_order(2), "Both orders should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_replace_can_fill_immediately()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price old_price = side == lob::Side::Buy ? 90 : 110;
+            const lob::Price crossing_price = side == lob::Side::Buy ? 105 : 95;
+            check(book.add_order(limit(1, side, old_price, 100)), "Setup failed");
+            check(book.add_order(limit(2, opposite(side), 100, 40)), "Setup failed");
+            check(book.replace_order(1, crossing_price, 40),
+                  "A fully filled replacement should return true");
+            check(book.trades().size() == 1, "Replacement should execute one trade");
+            check_trade(book.trades().at(0), side, 1, 2, 100, 40);
+            check_empty(book);
+            check(!book.cancel_order(1), "Filled replacement should not remain indexed");
+            check(!book.replace_order(1, crossing_price, 10),
+                  "Cannot replace an already filled order");
+            check(book.trades().size() == 1, "Rejected replacement changed trade history");
+        }
+    }
+
+    void test_replace_partial_fill_stores_remainder()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price old_price = side == lob::Side::Buy ? 90 : 110;
+            const lob::Price crossing_price = side == lob::Side::Buy ? 105 : 95;
+            check(book.add_order(limit(1, side, old_price, 100)), "Setup failed");
+            check(book.add_order(limit(2, opposite(side), 100, 40)), "Setup failed");
+            check(book.replace_order(1, crossing_price, 100), "Replacement should succeed");
+            check(book.trades().size() == 1, "Replacement should execute one trade");
+            check_trade(book.trades().at(0), side, 1, 2, 100, 40);
+            check(Access::index(book).size() == 1, "Only replacement remainder should remain");
+            check(stored_order(book, 1).quantity == 60, "Replacement remainder should be 60");
+            check(stored_order(book, 1).price == crossing_price,
+                  "Replacement remainder should use its new limit price");
+            if (side == lob::Side::Buy)
+            {
+                check(Access::bids(book).count(old_price) == 0, "Old bid level remains");
+                check(Access::asks(book).empty(), "Filled ask level remains");
+            }
+            else
+            {
+                check(Access::asks(book).count(old_price) == 0, "Old ask level remains");
+                check(Access::bids(book).empty(), "Filled bid level remains");
+            }
+            check(book.cancel_order(1), "Replacement remainder should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_replace_after_partial_fill_sets_remaining_quantity()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.add_order(limit(1, side, 100, 100)), "Setup failed");
+            check(book.add_order(limit(2, opposite(side), 100, 40)), "Setup failed");
+            check(stored_order(book, 1).quantity == 60, "Initial remainder should be 60");
+            check(book.add_order(limit(3, side, 100, 50)), "Setup failed");
+            check(book.replace_order(1, 100, 25), "Partially filled order should be replaceable");
+            check(stored_order(book, 1).quantity == 25,
+                  "New quantity means new remaining quantity, not original total");
+            check(book.trades().size() == 1, "Non-crossing replacement changed history");
+            check(book.add_order(lob::Order{
+                      4, opposite(side), lob::OrderType::Market, 0, 60}),
+                  "Market order should consume updated queue");
+            check(book.trades().size() == 3, "History should contain all three trades");
+            check_trade(book.trades().at(0), opposite(side), 2, 1, 100, 40);
+            check_trade(book.trades().at(1), opposite(side), 4, 3, 100, 50);
+            check_trade(book.trades().at(2), opposite(side), 4, 1, 100, 10);
+            check(stored_order(book, 1).quantity == 15, "Replacement should retain 15");
+            check(Access::index(book).size() == 1, "Only replacement remainder should remain");
+            check(book.cancel_order(1), "Replacement remainder should cancel");
+            check_empty(book);
+        }
+    }
+}
+
+int main()
+{
+    struct TestCase
+    {
+        const char* name;
+        void (*run)();
+    };
+
+    const TestCase tests[] = {
+        {"Buy add, copy ownership, and cancel", test_buy_add_and_cancel},
+        {"Sell add and cancel", test_sell_add_and_cancel},
+        {"Duplicate IDs rejected across both sides", test_duplicate_id},
+        {"Zero quantity rejected", test_zero_quantity},
+        {"Market orders accepted without resting in an empty book", test_market_orders_empty_book},
+        {"Unknown cancellation leaves book unchanged", test_unknown_cancel},
+        {"Cancel middle buy without damaging other orders", test_cancel_middle_buy},
+        {"Cancel middle sell without damaging other orders", test_cancel_middle_sell},
+        {"Price sorting and arrival order", test_price_order_and_fifo},
+        {"Empty price levels removed; other levels preserved", test_remove_price_level},
+        {"Cancelled IDs and removed levels can be reused", test_reuse_id_and_price_level},
+        {"Index stores correct sides, prices, and iterators", test_index_locations},
+        {"Non-crossing orders do not trade (both sides)", test_non_crossing_orders},
+        {"Exact fills, cleanup, and filled ID reuse (both sides)", test_exact_fill_and_filled_id_reuse},
+        {"Trades execute at resting prices (both sides)", test_execution_at_resting_price},
+        {"Partial resting orders remain cancellable (both sides)", test_partial_resting_order},
+        {"Incoming remainders and caller copy preserved (both sides)", test_incoming_remainder_and_caller_copy},
+        {"Matching follows best price across levels (both sides)", test_matching_price_priority},
+        {"Matching follows arrival order at same price (both sides)", test_matching_time_priority},
+        {"Partial fills keep priority and trade history (both sides)", test_partial_fill_keeps_priority_and_history},
+        {"Matching stops at the incoming limit (both sides)", test_stop_at_limit_price},
+        {"Matching stops safely when opposite side empties (both sides)", test_opposite_side_exhausted},
+        {"Rejected orders cannot match or change history (both sides)", test_rejections_before_matching},
+        {"Stored incoming remainder can trade later (both sides)", test_remainder_can_trade_later},
+        {"Market exact fills ignore supplied prices (both sides)", test_market_exact_fill_ignores_price},
+        {"Market partial fills preserve resting remainders (both sides)", test_market_partial_resting_order},
+        {"Market matching follows price-time priority (both sides)", test_market_price_and_time_priority},
+        {"Unfilled market quantity is discarded permanently (both sides)", test_market_discards_unfilled_quantity},
+        {"Market orders preserve same-side orders (both sides)", test_market_preserves_same_side_orders},
+        {"Market validation and ID reuse (both sides)", test_invalid_market_orders_and_id_reuse},
+        {"Unknown replacement leaves book unchanged (both sides)", test_replace_unknown_order},
+        {"Zero-quantity replacement preserves original and priority (both sides)", test_replace_zero_preserves_original},
+        {"Quantity replacement loses time priority (both sides)", test_replace_quantity_loses_priority},
+        {"Identical replacement also loses priority (both sides)", test_replace_unchanged_terms_loses_priority},
+        {"Price replacement moves levels and updates index (both sides)", test_replace_price_moves_level},
+        {"Replacement can execute immediately and fully fill (both sides)", test_replace_can_fill_immediately},
+        {"Partially filled replacement stores its remainder (both sides)", test_replace_partial_fill_stores_remainder},
+        {"Replacement quantity means new remaining quantity (both sides)", test_replace_after_partial_fill_sets_remaining_quantity}
+    };
+
+    int passed = 0;
+    int failed = 0;
+    for (const auto& test : tests)
+    {
+        try
+        {
+            test.run();
+            ++passed;
+            std::cout << "[PASS] " << test.name << '\n';
+        }
+        catch (const std::exception& error)
+        {
+            ++failed;
+            std::cout << "[FAIL] " << test.name << ": " << error.what() << '\n';
+        }
+    }
+
+    std::cout << '\n' << passed << " passed, " << failed << " failed.\n";
+    return failed == 0 ? 0 : 1;
+}
