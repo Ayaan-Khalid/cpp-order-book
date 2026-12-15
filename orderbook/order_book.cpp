@@ -222,6 +222,12 @@ namespace lob
 			return RejectReason::InvalidOrderType;
 		}
 
+		// Validate limit-order entry prices against the inclusive configured band.
+		if (order.type == OrderType::Limit
+			&& (order.price < min_price_ || order.price > max_price_))
+		{
+			return RejectReason::PriceOutsideBand;
+		}
 		return RejectReason::None;
 	}
 
@@ -234,6 +240,19 @@ namespace lob
 		}
 
 		max_quantity_ = value;
+		return true;
+	}
+
+	// Set the minimum and maximum allowed prices for limit orders in the book
+	bool OrderBook::set_price_band(Price minimum, Price maximum)
+	{
+		if (minimum > maximum)
+		{
+			return false;
+		}
+
+		min_price_ = minimum;
+		max_price_ = maximum;
 		return true;
 	}
 }

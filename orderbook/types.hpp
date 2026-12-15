@@ -43,7 +43,8 @@ namespace lob
 		QuantityTooLarge,
 		InvalidSide,
 		InvalidOrderType,
-		UnknownOrder
+		UnknownOrder,
+		PriceOutsideBand
 	};
 
 	struct OrderResult
@@ -63,6 +64,7 @@ namespace lob
 		case RejectReason::InvalidSide: return "Invalid order side";
 		case RejectReason::InvalidOrderType: return "Invalid order type";
 		case RejectReason::UnknownOrder: return "Order not found";
+		case RejectReason::PriceOutsideBand: return "Limit price outside configured band";
 		}
 
 		return "Unknown rejection reason";

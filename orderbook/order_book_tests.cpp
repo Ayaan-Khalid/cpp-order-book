@@ -1,4 +1,3 @@
-// Day 8 step 1: structured rejection reasons and maximum quantity.
 #include "order_book.hpp"
 
 #include <cstdint>
@@ -1105,6 +1104,174 @@ namespace
             check_empty(book);
         }
     }
+    void test_default_band_allows_price_range()
+    {
+        lob::OrderBook book;
+        const auto lowest = std::numeric_limits<lob::Price>::lowest();
+        const auto highest = std::numeric_limits<lob::Price>::max();
+        check_result(book.add_order(limit(1, lob::Side::Buy, lowest, 1)), lob::RejectReason::None);
+        check_result(book.add_order(limit(2, lob::Side::Sell, highest, 1)), lob::RejectReason::None);
+        check(book.trades().empty(), "Extreme non-crossing prices should not trade");
+        check(book.cancel_order(1) && book.cancel_order(2), "Extreme-price orders should cancel");
+        check_empty(book);
+    }
+
+    void test_price_band_inclusive_boundaries()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.set_price_band(95, 105), "Valid band should be accepted");
+            check_result(book.add_order(limit(1, side, 95, 1)), lob::RejectReason::None);
+            check_result(book.add_order(limit(2, side, 105, 1)), lob::RejectReason::None);
+            check_result(book.add_order(limit(3, side, 100, 1)), lob::RejectReason::None);
+            check(Access::index(book).size() == 3, "Both boundaries and interior should be accepted");
+            check(book.cancel_order(1) && book.cancel_order(2) && book.cancel_order(3),
+                  "Accepted band orders should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_out_of_band_orders_cannot_match()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.set_price_band(95, 105), "Setup failed");
+            check_result(book.add_order(limit(1, opposite(side), 100, 100)), lob::RejectReason::None);
+            // One of these prices would cross. Both must fail before matching.
+            check_result(book.add_order(limit(2, side, 94, 40)), lob::RejectReason::PriceOutsideBand);
+            check_result(book.add_order(limit(2, side, 106, 40)), lob::RejectReason::PriceOutsideBand);
+            check(book.trades().empty(), "Out-of-band orders must not create trades");
+            check(Access::index(book).size() == 1, "Rejected prices must not create active IDs");
+            check(stored_order(book, 1).quantity == 100, "Rejected price consumed liquidity");
+            check_result(book.add_order(limit(2, side, 100, 40)), lob::RejectReason::None);
+            check(book.trades().size() == 1, "Valid retry should trade");
+            check_trade(book.trades().at(0), side, 2, 1, 100, 40);
+            check(stored_order(book, 1).quantity == 60, "Valid fill should leave 60");
+            check(book.cancel_order(1), "Resting remainder should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_invalid_price_band_preserves_previous_band()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.set_price_band(95, 105), "Setup failed");
+            check_result(book.add_order(limit(1, side, 100, 1)), lob::RejectReason::None);
+            check(!book.set_price_band(110, 90), "Reversed band must be rejected");
+            check(stored_order(book, 1).price == 100, "Rejected band update changed existing order");
+            check_result(book.add_order(limit(2, side, 95, 1)), lob::RejectReason::None);
+            check_result(book.add_order(limit(3, side, 105, 1)), lob::RejectReason::None);
+            check_result(book.add_order(limit(4, side, 94, 1)), lob::RejectReason::PriceOutsideBand);
+            check_result(book.add_order(limit(4, side, 106, 1)), lob::RejectReason::PriceOutsideBand);
+            check(Access::index(book).size() == 3, "Invalid configuration changed accepted range");
+            check(book.cancel_order(1) && book.cancel_order(2) && book.cancel_order(3),
+                  "Original and boundary orders should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_out_of_band_replacement_preserves_order()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.set_price_band(95, 105), "Setup failed");
+            check_result(book.add_order(limit(1, side, 100, 100)), lob::RejectReason::None);
+            check_result(book.add_order(limit(2, side, 100, 100)), lob::RejectReason::None);
+            check_result(book.replace_order(1, 94, 50), lob::RejectReason::PriceOutsideBand);
+            check_result(book.replace_order(1, 106, 50), lob::RejectReason::PriceOutsideBand);
+            check(stored_order(book, 1).price == 100 && stored_order(book, 1).quantity == 100,
+                  "Rejected replacement changed original price or quantity");
+            check(Access::index(book).size() == 2, "Rejected replacement changed active IDs");
+            check_result(book.add_order(lob::Order{
+                             3, opposite(side), lob::OrderType::Market, 0, 100}),
+                         lob::RejectReason::None);
+            check(book.trades().size() == 1, "Expected one trade with the first resting order");
+            check_trade(book.trades().at(0), opposite(side), 3, 1, 100, 100);
+            check(stored_order(book, 2).quantity == 100, "Rejected replacement changed original priority");
+            check(book.cancel_order(2), "Second resting order should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_market_price_field_ignores_band()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.set_price_band(95, 105), "Setup failed");
+            check_result(book.add_order(limit(1, opposite(side), 100, 40)), lob::RejectReason::None);
+            const lob::Price ignored_price = side == lob::Side::Buy ? 0 : 1000;
+            check_result(book.add_order(lob::Order{
+                             2, side, lob::OrderType::Market, ignored_price, 100}),
+                         lob::RejectReason::None);
+            check(book.trades().size() == 1, "Market should trade despite its unused price field");
+            check_trade(book.trades().at(0), side, 2, 1, 100, 40);
+            check_empty(book);
+            check_result(book.add_order(lob::Order{
+                             3, side, lob::OrderType::Market, 0, 10}),
+                         lob::RejectReason::None);
+            check(book.trades().size() == 1, "Empty-book market should not create trades");
+            check_empty(book);
+        }
+    }
+
+    void test_runtime_band_changes_preserve_existing_orders()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price original_price = side == lob::Side::Buy ? 90 : 110;
+            check(book.set_price_band(90, 110), "Setup failed");
+            check_result(book.add_order(limit(1, side, original_price, 100)), lob::RejectReason::None);
+            check(book.set_price_band(95, 105), "Band update should succeed");
+            check(stored_order(book, 1).price == original_price && stored_order(book, 1).quantity == 100,
+                  "Band update must preserve existing orders");
+            check_result(book.add_order(limit(2, side, original_price, 10)),
+                         lob::RejectReason::PriceOutsideBand);
+            check_result(book.replace_order(1, original_price, 50),
+                         lob::RejectReason::PriceOutsideBand);
+            // This is an entry-price check, not an execution-price collar.
+            // Existing orders remain executable after a configuration change.
+            check_result(book.add_order(lob::Order{
+                             3, opposite(side), lob::OrderType::Market, 0, 40}),
+                         lob::RejectReason::None);
+            check(book.trades().size() == 1, "Existing out-of-band order should remain executable");
+            check_trade(book.trades().at(0), opposite(side), 3, 1, original_price, 40);
+            check(stored_order(book, 1).quantity == 60, "Existing order should retain 60");
+            check_result(book.replace_order(1, 100, 50), lob::RejectReason::None);
+            check(stored_order(book, 1).price == 100 && stored_order(book, 1).quantity == 50,
+                  "Replacement inside the new band should succeed");
+            check(book.cancel_order(1), "Updated order should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_single_tick_and_signed_price_bands()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.set_price_band(100, 100), "A one-price band should be valid");
+            check_result(book.add_order(limit(1, side, 100, 1)), lob::RejectReason::None);
+            check_result(book.add_order(limit(2, side, 99, 1)), lob::RejectReason::PriceOutsideBand);
+            check_result(book.add_order(limit(2, side, 101, 1)), lob::RejectReason::PriceOutsideBand);
+            check(book.cancel_order(1), "Single-price order should cancel");
+            check(book.set_price_band(-5, 5), "Signed price bounds should be supported");
+            check_result(book.add_order(limit(3, side, -5, 1)), lob::RejectReason::None);
+            check_result(book.add_order(limit(4, side, 0, 1)), lob::RejectReason::None);
+            check_result(book.add_order(limit(5, side, 5, 1)), lob::RejectReason::None);
+            check_result(book.add_order(limit(6, side, -6, 1)), lob::RejectReason::PriceOutsideBand);
+            check_result(book.add_order(limit(6, side, 6, 1)), lob::RejectReason::PriceOutsideBand);
+            check(book.cancel_order(3) && book.cancel_order(4) && book.cancel_order(5),
+                  "Signed-price orders should cancel");
+            check_empty(book);
+        }
+    }
 }
 
 int main()
@@ -1161,7 +1328,15 @@ int main()
         {"Replacement validates maximum before cancellation (both sides)", test_replacement_respects_updated_maximum},
         {"Structured results explain rejection reasons", test_structured_rejection_reasons},
         {"Each submission keeps its own result", test_results_are_independent},
-        {"Maximum quantity supports the full 64-bit range (both sides)", test_full_width_quantity_limit}
+        {"Maximum quantity supports the full 64-bit range (both sides)", test_full_width_quantity_limit},
+        {"Default band allows the full signed price range", test_default_band_allows_price_range},
+        {"Price band includes both boundaries (both sides)", test_price_band_inclusive_boundaries},
+        {"Out-of-band orders cannot match (both sides)", test_out_of_band_orders_cannot_match},
+        {"Invalid band update preserves the previous configuration (both sides)", test_invalid_price_band_preserves_previous_band},
+        {"Out-of-band replacement preserves order and priority (both sides)", test_out_of_band_replacement_preserves_order},
+        {"Market order price fields bypass the entry band (both sides)", test_market_price_field_ignores_band},
+        {"Runtime band updates preserve existing executable orders (both sides)", test_runtime_band_changes_preserve_existing_orders},
+        {"Single-price and signed-price bands work (both sides)", test_single_tick_and_signed_price_bands}
     };
 
     int passed = 0;

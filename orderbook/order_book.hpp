@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <list>
 #include <map>
 #include <unordered_map>
@@ -18,6 +19,7 @@ namespace lob
 		bool cancel_order(OrderId order_id);
 		OrderResult replace_order(OrderId id, Price new_price, Quantity new_quantity);
 		bool set_max_quantity(Quantity value);
+		bool set_price_band(Price minimum, Price maximum);
 
 		// Disable copying: copied index iterators would still point into the original book
 		OrderBook() = default;
@@ -34,6 +36,8 @@ namespace lob
 		void match_buy(Order& incoming);
 		void match_sell(Order& incoming);
 		Quantity max_quantity_ = 1000;
+		Price min_price_ = std::numeric_limits<Price>::lowest();
+		Price max_price_ = std::numeric_limits<Price>::max();
 
 		RejectReason validate_order(const Order& order) const;
 

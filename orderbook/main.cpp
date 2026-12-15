@@ -11,6 +11,7 @@ int main()
     std::cout << "Order book console. Type HELP for commands.\n";
     std::string line;
     lob::OrderBook book;
+    book.set_price_band(9500, 10500);
     lob::OrderId next_id = 1;
 
     while (true)
