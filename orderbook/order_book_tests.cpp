@@ -6,6 +6,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 
 namespace lob
@@ -27,6 +28,16 @@ namespace lob
         static const auto& index(const OrderBook& book)
         {
             return book.order_index_;
+        }
+
+        static const auto& accounted(const OrderBook& book)
+        {
+            return book.open_notional_;
+        }
+
+        static const auto& caps(const OrderBook& book)
+        {
+            return book.client_notional_limits_;
         }
     };
 }
@@ -1096,12 +1107,13 @@ namespace
             lob::OrderBook book;
             const auto maximum = std::numeric_limits<lob::Quantity>::max();
             check(book.set_max_quantity(maximum), "Full-width maximum should be accepted");
-            check_result(book.add_order(limit(1, opposite(side), 100, maximum)), lob::RejectReason::None);
+            // Price 1 keeps maximum quantity's notional representable.
+            check_result(book.add_order(limit(1, opposite(side), 1, maximum)), lob::RejectReason::None);
             check_result(book.add_order(lob::Order{
                              2, side, lob::OrderType::Market, 0, maximum}),
                          lob::RejectReason::None);
             check(book.trades().size() == 1, "Expected one full-width quantity trade");
-            check_trade(book.trades().at(0), side, 2, 1, 100, maximum);
+            check_trade(book.trades().at(0), side, 2, 1, 1, maximum);
             check_empty(book);
         }
     }
@@ -1375,6 +1387,412 @@ namespace
     }
 }
 
+namespace
+{
+    // Independently recompute totals from the actual resting orders.
+    void check_notional_invariants(const lob::OrderBook& book)
+    {
+        std::unordered_map<lob::ClientId, lob::Notional> expected;
+        std::size_t count = 0;
+        const auto inspect = [&](const auto& levels, lob::Side side)
+        {
+            for (const auto& level : levels)
+            {
+                check(!level.second.empty(), "Empty price level retained");
+                for (const auto& order : level.second)
+                {
+                    check(order.quantity > 0 && order.type == lob::OrderType::Limit,
+                          "Only positive remaining limit quantities may rest");
+                    check(order.side == side && order.price == level.first,
+                          "Order stored at the wrong side or price");
+                    const auto& location = Access::index(book).at(order.id);
+                    check(location.side == side && location.price == order.price
+                              && &*location.position == &order,
+                          "Index must point to the actual resting order");
+                    auto magnitude = static_cast<lob::Notional>(order.price);
+                    if (order.price < 0)
+                    {
+                        magnitude = lob::Notional{0} - magnitude;
+                    }
+                    constexpr auto maximum = std::numeric_limits<lob::Notional>::max();
+                    check(magnitude == 0 || order.quantity <= maximum / magnitude,
+                          "An unrepresentable order was stored");
+                    const auto amount = magnitude * order.quantity;
+                    auto& total = expected[order.client_id];
+                    check(amount <= maximum - total, "A client's true total overflows");
+                    total += amount;
+                    ++count;
+                }
+            }
+        };
+        inspect(Access::bids(book), lob::Side::Buy);
+        inspect(Access::asks(book), lob::Side::Sell);
+        check(count == Access::index(book).size(), "Index has extra entries");
+        for (const auto& entry : expected)
+        {
+            check(book.open_notional(entry.first) == entry.second,
+                  "Counter differs from the orders' actual remaining notional");
+        }
+        for (const auto& entry : Access::accounted(book))
+        {
+            check(entry.second == expected[entry.first], "Counter retained phantom exposure");
+            check(entry.second <= book.client_notional_limit(entry.first), "Client cap exceeded");
+        }
+    }
+
+    std::string fingerprint(const lob::OrderBook& book)
+    {
+        std::ostringstream out;
+        const auto append = [&](const auto& levels)
+        {
+            for (const auto& level : levels)
+            {
+                out << "P" << level.first << ':';
+                for (const auto& order : level.second)
+                {
+                    out << order.id << ',' << order.price << ',' << order.quantity
+                        << ',' << order.client_id << ';';
+                }
+            }
+        };
+        out << 'B'; append(Access::bids(book));
+        out << 'A'; append(Access::asks(book));
+        out << 'T';
+        for (const auto& trade : book.trades())
+        {
+            out << trade.buy_id << ',' << trade.sell_id << ',' << trade.price
+                << ',' << trade.quantity << ';';
+        }
+        const std::map<lob::ClientId, lob::Notional> totals(
+            Access::accounted(book).begin(), Access::accounted(book).end());
+        const std::map<lob::ClientId, lob::Notional> caps(
+            Access::caps(book).begin(), Access::caps(book).end());
+        out << 'N';
+        for (const auto& entry : totals) out << entry.first << ':' << entry.second << ';';
+        out << 'C';
+        for (const auto& entry : caps) out << entry.first << ':' << entry.second << ';';
+        return out.str();
+    }
+
+    void test_notional_defaults_and_lookup()
+    {
+        lob::OrderBook book;
+        constexpr auto maximum = std::numeric_limits<lob::Notional>::max();
+        check(book.open_notional(11) == 0, "Unknown client must have zero exposure");
+        check(book.client_notional_limit(11) == maximum, "Default cap must be the type maximum");
+        check(book.open_notional(0) == 0, "Invalid client must have no exposure");
+        check(Access::accounted(book).empty() && Access::caps(book).empty(),
+              "Queries must not insert entries");
+        check(!book.set_client_notional_limit(0, 100), "Client zero cannot have a cap");
+        check(Access::caps(book).empty(), "Invalid setter must not insert a cap");
+    }
+
+    void test_notional_cap_updates()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.set_client_notional_limit(11, 1000), "Initial cap should succeed");
+            check_result(book.add_order(limit(1, side, 100, 5, 11)), lob::RejectReason::None);
+            const auto before = fingerprint(book);
+            check(!book.set_client_notional_limit(11, 499), "Cannot lower cap below exposure");
+            check(fingerprint(book) == before, "Rejected setter changed state");
+            check(book.set_client_notional_limit(11, 500), "Cap may equal current exposure");
+            check(book.set_client_notional_limit(11, 2000), "Cap may be raised");
+            check(book.cancel_order(1), "Cancellation should succeed");
+            check(book.set_client_notional_limit(11, 0), "Zero cap allowed at zero exposure");
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_clients_and_sides()
+    {
+        lob::OrderBook book;
+        check_result(book.add_order(limit(1, lob::Side::Buy, 100, 3, 11)), lob::RejectReason::None);
+        check_result(book.add_order(limit(2, lob::Side::Sell, 110, 2, 11)), lob::RejectReason::None);
+        check_result(book.add_order(limit(3, lob::Side::Buy, 99, 2, 22)), lob::RejectReason::None);
+        check(book.open_notional(11) == 520, "Both sides must contribute positively");
+        check(book.open_notional(22) == 198, "Client totals must be independent");
+        check(book.cancel_order(1), "First order should cancel");
+        check(book.open_notional(11) == 220 && book.open_notional(22) == 198,
+              "Cancellation charged the wrong client or amount");
+        check_notional_invariants(book);
+    }
+
+    void test_notional_cap_before_matching()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price same_side_price = side == lob::Side::Buy ? 99 : 101;
+            const auto old_amount = static_cast<lob::Notional>(same_side_price) * 2;
+            check(book.set_client_notional_limit(11, old_amount + 200), "Cap should succeed");
+            check_result(book.add_order(limit(1, side, same_side_price, 2, 11)), lob::RejectReason::None);
+            check_result(book.add_order(limit(2, opposite(side), 100, 10, 22)), lob::RejectReason::None);
+            const auto before = fingerprint(book);
+            check_result(book.add_order(limit(3, side, 100, 3, 11)),
+                         lob::RejectReason::ClientNotionalLimitExceeded);
+            check(fingerprint(book) == before, "Cap rejection changed liquidity, totals, or trades");
+            check_result(book.add_order(limit(3, side, 100, 2, 11)), lob::RejectReason::None);
+            check(book.open_notional(11) == old_amount, "Fully filled incoming order must not rest");
+            check(book.open_notional(22) == 800, "Resting owner must lose the filled notional");
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_partial_and_full_resting_fills()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check_result(book.add_order(limit(1, opposite(side), 100, 10, 11)), lob::RejectReason::None);
+            check_result(book.add_order(lob::Order{2, side, lob::OrderType::Market, 0, 4, 22}),
+                         lob::RejectReason::None);
+            check(book.open_notional(11) == 600 && book.open_notional(22) == 0,
+                  "Partial fill should release only filled resting exposure");
+            check_result(book.add_order(lob::Order{3, side, lob::OrderType::Market, 0, 6, 22}),
+                         lob::RejectReason::None);
+            check(book.open_notional(11) == 0, "Full fill must release exactly once");
+            check(!book.cancel_order(1), "Filled ID must be removed");
+            check_empty(book);
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_incoming_remainder()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price incoming_price = side == lob::Side::Buy ? 105 : 95;
+            check_result(book.add_order(limit(1, opposite(side), 100, 3, 22)), lob::RejectReason::None);
+            check_result(book.add_order(limit(2, side, incoming_price, 5, 11)), lob::RejectReason::None);
+            check(book.open_notional(11) == static_cast<lob::Notional>(incoming_price) * 2,
+                  "Incoming remainder must use its own limit price");
+            check(book.open_notional(22) == 0, "Filled resting owner should have zero exposure");
+            check(book.cancel_order(2), "Incoming remainder should cancel");
+            check(book.open_notional(11) == 0, "Cancelling remainder must clear its exposure");
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_market_bypass()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.set_client_notional_limit(11, 0), "Zero cap should succeed");
+            check_result(book.add_order(limit(1, opposite(side), 100, 3, 22)), lob::RejectReason::None);
+            const auto before = fingerprint(book);
+            check_result(book.add_order(limit(2, side, 100, 3, 11)),
+                         lob::RejectReason::ClientNotionalLimitExceeded);
+            check(fingerprint(book) == before, "Immediately filling limit still needs admission capacity");
+            check_result(book.add_order(lob::Order{2, side, lob::OrderType::Market,
+                             std::numeric_limits<lob::Price>::lowest(), 5, 11}),
+                         lob::RejectReason::None);
+            check(book.open_notional(11) == 0 && book.open_notional(22) == 0,
+                  "Market order must not reserve notional");
+            check_empty(book);
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_sweep_owners_and_prices()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price next_price = side == lob::Side::Buy ? 101 : 99;
+            check_result(book.add_order(limit(1, opposite(side), 100, 2, 11)), lob::RejectReason::None);
+            check_result(book.add_order(limit(2, opposite(side), next_price, 3, 22)), lob::RejectReason::None);
+            check_result(book.add_order(limit(3, opposite(side), next_price, 4, 11)), lob::RejectReason::None);
+            check_result(book.add_order(lob::Order{4, side, lob::OrderType::Market, 0, 6, 33}),
+                         lob::RejectReason::None);
+            check(book.open_notional(11) == static_cast<lob::Notional>(next_price) * 3,
+                  "Sweep debited the wrong price or resting owner");
+            check(book.open_notional(22) == 0 && book.open_notional(33) == 0,
+                  "Sweep retained filled or incoming exposure");
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_replacement_credit_and_rejection()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.set_client_notional_limit(11, 700), "Cap should succeed");
+            check_result(book.add_order(limit(1, side, 100, 5, 11)), lob::RejectReason::None);
+            check_result(book.add_order(limit(2, side, 100, 2, 11)), lob::RejectReason::None);
+            check_result(book.replace_order(1, 100, 5), lob::RejectReason::None);
+            check(book.open_notional(11) == 700, "Replacement must credit the original first");
+            const auto before = fingerprint(book);
+            check_result(book.replace_order(2, 100, 3), lob::RejectReason::ClientNotionalLimitExceeded);
+            check(fingerprint(book) == before, "Rejected replacement must preserve priority and totals");
+            check_result(book.replace_order(1, 100, 3), lob::RejectReason::None);
+            check(book.open_notional(11) == 500 && stored_order(book, 1).client_id == 11,
+                  "Shrinking replacement should release exposure and preserve ownership");
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_replacement_matching()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price old_price = side == lob::Side::Buy ? 90 : 110;
+            const lob::Price new_price = side == lob::Side::Buy ? 105 : 95;
+            check_result(book.add_order(limit(1, side, old_price, 5, 11)), lob::RejectReason::None);
+            check_result(book.add_order(limit(2, opposite(side), 100, 3, 22)), lob::RejectReason::None);
+            check_result(book.replace_order(1, new_price, 5), lob::RejectReason::None);
+            check(book.open_notional(11) == static_cast<lob::Notional>(new_price) * 2,
+                  "Replacement must count only its remainder at the replacement price");
+            check(book.open_notional(22) == 0, "Matching replacement must release resting exposure");
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_product_overflow_before_matching()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const auto price = side == lob::Side::Buy
+                ? std::numeric_limits<lob::Price>::max()
+                : std::numeric_limits<lob::Price>::lowest();
+            check_result(book.add_order(limit(1, opposite(side), 1, 10, 22)), lob::RejectReason::None);
+            const auto before = fingerprint(book);
+            check_result(book.add_order(limit(2, side, price, 3, 11)), lob::RejectReason::NotionalOverflow);
+            check(fingerprint(book) == before, "Overflow must reject before matching or reserving ID");
+            check_result(book.add_order(limit(2, side, 1, 1, 11)), lob::RejectReason::None);
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_total_overflow()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            constexpr auto maximum = std::numeric_limits<lob::Notional>::max();
+            check(book.set_max_quantity(maximum), "Maximum quantity should succeed");
+            check_result(book.add_order(limit(1, side, 1, maximum, 11)), lob::RejectReason::None);
+            const auto before = fingerprint(book);
+            check_result(book.add_order(limit(2, side, 1, 1, 11)), lob::RejectReason::NotionalOverflow);
+            check(fingerprint(book) == before, "Total overflow changed existing exposure");
+            check_result(book.add_order(limit(2, side, 1, 1, 22)), lob::RejectReason::None);
+            check_result(book.add_order(limit(3, side, 0, 1, 11)), lob::RejectReason::None);
+            check(book.open_notional(11) == maximum && book.open_notional(22) == 1,
+                  "Maximum exposure must be exact and isolated per client");
+            check(book.cancel_order(1), "Full-width exposure should cancel");
+            check(book.open_notional(11) == 0, "Zero-priced order contributes zero");
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_replacement_overflow_preserves_original()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            constexpr auto maximum = std::numeric_limits<lob::Notional>::max();
+            check(book.set_max_quantity(maximum), "Maximum quantity should succeed");
+            check_result(book.add_order(limit(1, side, 1, maximum - 5, 11)), lob::RejectReason::None);
+            check_result(book.add_order(limit(2, side, 1, 4, 11)), lob::RejectReason::None);
+            const auto before = fingerprint(book);
+            check_result(book.replace_order(1, 1, maximum - 3), lob::RejectReason::NotionalOverflow);
+            check(fingerprint(book) == before, "Aggregate overflow replacement removed the original");
+            check_result(book.replace_order(1, 2, maximum - 5), lob::RejectReason::NotionalOverflow);
+            check(fingerprint(book) == before, "Product overflow replacement changed the original");
+            check_result(book.replace_order(1, 1, maximum - 6), lob::RejectReason::None);
+            check(book.open_notional(11) == maximum - 2, "Replacement credit lost precision");
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_signed_price_extremes()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            constexpr auto lowest = std::numeric_limits<lob::Price>::lowest();
+            constexpr auto highest = std::numeric_limits<lob::Price>::max();
+            constexpr auto maximum = std::numeric_limits<lob::Notional>::max();
+            check_result(book.add_order(limit(1, side, lowest, 1, 11)), lob::RejectReason::None);
+            check(book.open_notional(11) == (lob::Notional{1} << 63), "INT64_MIN magnitude is wrong");
+            check_result(book.add_order(limit(2, side, highest, 1, 11)), lob::RejectReason::None);
+            check(book.open_notional(11) == maximum, "Signed extremes should sum to UINT64_MAX");
+            check_result(book.replace_order(1, lowest, 1), lob::RejectReason::None);
+            const auto before = fingerprint(book);
+            check_result(book.add_order(limit(3, side, lowest, 2, 22)), lob::RejectReason::NotionalOverflow);
+            check(fingerprint(book) == before, "INT64_MIN product overflow changed state");
+            check(book.cancel_order(1), "INT64_MIN order should cancel");
+            check(book.open_notional(11) == static_cast<lob::Notional>(highest),
+                  "Cancelling negative price must subtract its magnitude");
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_negative_prices_do_not_net()
+    {
+        lob::OrderBook book;
+        check_result(book.add_order(limit(1, lob::Side::Buy, -100, 3, 11)), lob::RejectReason::None);
+        check_result(book.add_order(limit(2, lob::Side::Sell, 110, 2, 11)), lob::RejectReason::None);
+        check(book.open_notional(11) == 520, "Negative price must contribute its absolute value");
+        check_result(book.add_order(lob::Order{3, lob::Side::Sell, lob::OrderType::Market, 0, 1, 22}),
+                     lob::RejectReason::None);
+        check(book.open_notional(11) == 420, "Negative-price fill must release magnitude");
+        check_notional_invariants(book);
+    }
+
+    void test_notional_zero_price_and_zero_cap()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            constexpr auto maximum = std::numeric_limits<lob::Quantity>::max();
+            check(book.set_max_quantity(maximum), "Maximum quantity should succeed");
+            check(book.set_client_notional_limit(11, 0), "Zero cap should succeed");
+            check(book.set_client_notional_limit(22, 0), "Zero cap should succeed");
+            check_result(book.add_order(limit(1, opposite(side), 0, maximum, 11)), lob::RejectReason::None);
+            check_result(book.add_order(lob::Order{2, side, lob::OrderType::Market,
+                             std::numeric_limits<lob::Price>::lowest(), maximum, 22}),
+                         lob::RejectReason::None);
+            check_empty(book);
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_same_client_matching()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check(book.set_client_notional_limit(11, 799), "Cap should succeed");
+            check_result(book.add_order(limit(1, opposite(side), 100, 3, 11)), lob::RejectReason::None);
+            const auto before = fingerprint(book);
+            check_result(book.add_order(limit(2, side, 100, 5, 11)),
+                         lob::RejectReason::ClientNotionalLimitExceeded);
+            check(fingerprint(book) == before, "Admission must not credit possible future self-fills");
+            check(book.set_client_notional_limit(11, 800), "Exact admission cap should succeed");
+            check_result(book.add_order(limit(2, side, 100, 5, 11)), lob::RejectReason::None);
+            check(book.open_notional(11) == 200, "Self-fill must release resting notional before adding remainder");
+            check_notional_invariants(book);
+        }
+    }
+
+    void test_notional_rejection_messages()
+    {
+        check(std::string(lob::reject_reason_text(lob::RejectReason::NotionalOverflow))
+                  == "Notional exceeds supported range", "Overflow message is wrong");
+        check(std::string(lob::reject_reason_text(lob::RejectReason::ClientNotionalLimitExceeded))
+                  == "Client notional limit exceeded", "Client cap message is wrong");
+    }
+
+
+}
+
 int main()
 {
     struct TestCase
@@ -1443,7 +1861,25 @@ int main()
         {"Matching preserves client ownership (both sides)", test_matching_preserves_client_ownership},
         {"Replacement preserves original ownership (both sides)", test_replacement_preserves_client_ownership},
         {"Invalid client is rejected before matching (both sides)", test_invalid_client_rejected_before_matching},
-        {"Active order IDs remain unique across clients", test_order_ids_shared_across_clients}
+        {"Active order IDs remain unique across clients", test_order_ids_shared_across_clients},
+        {"Notional defaults and queries have no insertion side effects", test_notional_defaults_and_lookup},
+        {"Client caps reject invalid updates and accept inclusive boundaries", test_notional_cap_updates},
+        {"Both sides add positive exposure, independently per client", test_notional_clients_and_sides},
+        {"Client cap rejection precedes matching and leaves IDs reusable", test_notional_cap_before_matching},
+        {"Partial and full resting fills release notional exactly once", test_notional_partial_and_full_resting_fills},
+        {"Incoming remainders use their own limit price", test_notional_incoming_remainder},
+        {"Markets bypass open-notional caps and release resting exposure", test_notional_market_bypass},
+        {"Multi-level sweeps debit the correct owners and prices", test_notional_sweep_owners_and_prices},
+        {"Replacements receive original credit and rejected changes preserve FIFO", test_notional_replacement_credit_and_rejection},
+        {"Matching replacements account only for their remaining quantities", test_notional_replacement_matching},
+        {"Individual notional overflow rejects before matching", test_notional_product_overflow_before_matching},
+        {"Combined client totals cannot overflow", test_notional_total_overflow},
+        {"Overflowing replacements preserve their original orders", test_notional_replacement_overflow_preserves_original},
+        {"Signed extreme prices use exact unsigned magnitudes", test_notional_signed_price_extremes},
+        {"Negative prices do not offset positive notional", test_notional_negative_prices_do_not_net},
+        {"Zero prices and zero caps support full-width quantities", test_notional_zero_price_and_zero_cap},
+        {"Same-client matching maintains gross open exposure", test_notional_same_client_matching},
+        {"Notional rejection reasons have useful messages", test_notional_rejection_messages}
     };
 
     int passed = 0;

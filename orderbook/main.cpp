@@ -1,10 +1,10 @@
+#include "order_book.hpp"
+
+#include <charconv>
 #include <iostream>
 #include <sstream>
 #include <string>
-#include <charconv>
 #include <system_error>
-
-#include "order_book.hpp"
 
 int main()
 {
@@ -34,10 +34,26 @@ int main()
 
         if (command == "QUIT")
         {
+            std::string extra;
+
+            if (input >> extra)
+            {
+                std::cout << "Usage: QUIT\n";
+                continue;
+            }
+
             break;
         }
         else if (command == "HELP")
         {
+            std::string extra;
+
+            if (input >> extra)
+            {
+                std::cout << "Usage: HELP\n";
+                continue;
+            }
+
             std::cout << "HELP - Show available commands\n";
             std::cout << "QUIT - Exit the program\n";
             std::cout << "BUY LIMIT <quantity> @ <price> - Place a limit buy\n";
@@ -48,6 +64,8 @@ int main()
             std::cout << "CANCEL <order_id> - Cancel an active order\n";
             std::cout << "REPLACE <order_id> <quantity> @ <price> - Replace an active order\n";
             std::cout << "CLIENT <client_id> - Select the owner of new orders\n";
+            std::cout << "NOTIONAL - Show the active client's open notional and limit\n";
+            std::cout << "NOTIONAL_LIMIT <limit> - Set the active client's notional limit\n";
         }
         else if (command == "CLIENT")
         {
@@ -78,6 +96,51 @@ int main()
 
             current_client = client;
             std::cout << "Active client: " << current_client << '\n';
+        }
+        else if (command == "NOTIONAL")
+        {
+            std::string extra;
+
+            if (input >> extra)
+            {
+                std::cout << "Usage: NOTIONAL\n";
+                continue;
+            }
+
+            std::cout << "Client " << current_client
+                << ": open notional = " << book.open_notional(current_client)
+                << ", limit = " << book.client_notional_limit(current_client) << '\n';
+        }
+        else if (command == "NOTIONAL_LIMIT")
+        {
+            std::string limit_text;
+            std::string extra;
+
+            if (!(input >> limit_text) || (input >> extra))
+            {
+                std::cout << "Usage: NOTIONAL_LIMIT <limit>\n";
+                continue;
+            }
+
+            lob::Notional limit{};
+            const auto result = std::from_chars(
+                limit_text.data(), 
+                limit_text.data() + limit_text.size(), 
+                limit
+            );
+
+            if (result.ec != std::errc{} || result.ptr != limit_text.data() + limit_text.size())
+            {
+                std::cout << "Limit must be a non-negative whole number within uint64_t range.\n";
+                continue;
+            }
+            if (!book.set_client_notional_limit(current_client, limit))
+            {
+                std::cout << "Limit cannot be below the client's current open notional.\n";
+                continue;
+            }
+
+            std::cout << "Client " << current_client << " notional limit: " << limit << '\n';
         }
         else if (command == "BUY" || command == "SELL")
         {
@@ -253,13 +316,13 @@ int main()
             lob::OrderId id{};
             lob::Quantity quantity{};
 
-            auto id_result = std::from_chars(
+            const auto id_result = std::from_chars(
                 id_text.data(),
                 id_text.data() + id_text.size(),
                 id
             );
 
-            auto quantity_result = std::from_chars(
+            const auto quantity_result = std::from_chars(
                 quantity_text.data(),
                 quantity_text.data() + quantity_text.size(),
                 quantity

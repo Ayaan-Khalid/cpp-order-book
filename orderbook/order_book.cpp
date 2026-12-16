@@ -1,7 +1,10 @@
 #include "order_book.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <iterator>
+#include <limits>
+#include <stdexcept>
 
 namespace lob
 {
@@ -53,6 +56,10 @@ namespace lob
 			auto position = std::prev(level.end());
 			order_index_.emplace(incoming.id, OrderLocation{ incoming.side, incoming.price, position });
 		}
+
+		// Only the unfilled limit order remainder contributes to open notional.
+		open_notional_[incoming.client_id] += validated_notional(incoming.price, incoming.quantity);
+
 		return { true, RejectReason::None };
 	}
 
@@ -68,6 +75,10 @@ namespace lob
 		}
 
 		const auto& location = index_it->second;
+		const auto& resting = *location.position;
+
+		// Release the remaining notional before removing the order
+		open_notional_.at(resting.client_id) -= validated_notional(resting.price, resting.quantity);
 
 		// Remove order from list
 		if (location.side == Side::Buy)
@@ -135,11 +146,15 @@ namespace lob
 				traded_quantity
 				});
 
+			// Release only the filled portion of the resting owner's notional
+			open_notional_.at(resting.client_id) -= validated_notional(resting.price, traded_quantity);
+
 			incoming.quantity -= traded_quantity;
 			resting.quantity -= traded_quantity;
 
 			if (resting.quantity == 0)
 			{
+				// The zero-quantity entry has no remaining notional to subtract
 				cancel_order(resting.id);
 			}
 		}
@@ -162,11 +177,15 @@ namespace lob
 				traded_quantity
 				});
 
+			// Release only the filled portion of the resting owner's notional
+			open_notional_.at(resting.client_id) -= validated_notional(resting.price, traded_quantity);
+
 			incoming.quantity -= traded_quantity;
 			resting.quantity -= traded_quantity;
 
 			if (resting.quantity == 0)
 			{
+				// The zero-quantity entry has no remaining notional to subtract
 				cancel_order(resting.id);
 			}
 		}
@@ -177,18 +196,19 @@ namespace lob
 		OrderId id, Price new_price, Quantity new_quantity)
 	{
 		auto index_it = order_index_.find(id);
-
 		if (index_it == order_index_.end())
 		{
 			return { false, RejectReason::UnknownOrder };
 		}
 
 		Order replacement = *index_it->second.position;
+		const Notional released_notional =
+			validated_notional(replacement.price, replacement.quantity);
 		replacement.price = new_price;
 		replacement.quantity = new_quantity;
 
-		RejectReason reason = validate_order(replacement);
-
+		// Give credit for the original order without actually removing it yet
+		const RejectReason reason = validate_order(replacement, released_notional);
 		if (reason != RejectReason::None)
 		{
 			return { false, reason };
@@ -199,7 +219,7 @@ namespace lob
 	}
 
 	// Validate an order's parameters and return a rejection reason if invalid
-	RejectReason OrderBook::validate_order(const Order& order) const
+	RejectReason OrderBook::validate_order(const Order& order, Notional released_notional) const
 	{
 		if (order.quantity == 0)
 		{
@@ -234,10 +254,36 @@ namespace lob
 		{
 			return RejectReason::PriceOutsideBand;
 		}
+
+		// Validate that the order's notional fits within the client's remaining limit
+		if (order.type == OrderType::Limit)
+		{
+			Notional notional = 0;
+			if (!calculate_notional(order.price, order.quantity, notional))
+			{
+				return RejectReason::NotionalOverflow;
+			}
+
+			const Notional current = open_notional(order.client_id);
+			assert(released_notional <= current);
+			// A replacement receives credit for its original remaining notional
+			const Notional remaining = current - released_notional;
+			constexpr Notional maximum = std::numeric_limits<Notional>::max();
+
+			if (notional > maximum - remaining)
+			{
+				return RejectReason::NotionalOverflow;
+			}
+			if (remaining + notional > client_notional_limit(order.client_id))
+			{
+				return RejectReason::ClientNotionalLimitExceeded;
+			}
+		}
+
 		return RejectReason::None;
 	}
 
-	// Set the maximum allowed quantity for orders in the book
+	// Set the maximum quantity for new orders and replacements
 	bool OrderBook::set_max_quantity(Quantity value)
 	{
 		if (value == 0)
@@ -249,7 +295,7 @@ namespace lob
 		return true;
 	}
 
-	// Set the minimum and maximum allowed prices for limit orders in the book
+	// Set the inclusive entry-price band for new and replacement limit orders
 	bool OrderBook::set_price_band(Price minimum, Price maximum)
 	{
 		if (minimum > maximum)
@@ -260,5 +306,74 @@ namespace lob
 		min_price_ = minimum;
 		max_price_ = maximum;
 		return true;
+	}
+
+	// Return the total notional value of a client's resting orders
+	Notional OrderBook::open_notional(ClientId client_id) const
+	{
+		auto it = open_notional_.find(client_id);
+
+		if (it == open_notional_.end())
+		{
+			return 0;
+		}
+
+		return it->second;
+	}
+
+	// Return the client's configured limit or the maximum representable notional
+	Notional OrderBook::client_notional_limit(ClientId client_id) const
+	{
+		auto it = client_notional_limits_.find(client_id);
+		return it == client_notional_limits_.end()
+			? std::numeric_limits<Notional>::max() : it->second;
+	}
+
+	// Set the client limit, rejecting client 0 or a value below its current open notional
+	bool OrderBook::set_client_notional_limit(ClientId client_id, Notional limit)
+	{
+		if (client_id == 0 || limit < open_notional(client_id))
+		{
+			return false;
+		}
+		client_notional_limits_[client_id] = limit;
+		return true;
+	}
+
+	// Calculate absolute price x quantity, rejecting overflow
+	bool OrderBook::calculate_notional(
+		Price price, Quantity quantity, Notional& result)
+	{
+		Notional absolute_price;
+
+		if (price < 0)
+		{
+			absolute_price = static_cast<Notional>(-(price + 1)) + 1;
+		}
+		else
+		{
+			absolute_price = static_cast<Notional>(price);
+		}
+
+		constexpr Notional maximum = std::numeric_limits<Notional>::max();
+
+		if (absolute_price != 0 && quantity > maximum / absolute_price)
+		{
+			return false;
+		}
+
+		result = absolute_price * quantity;
+		return true;
+	}
+
+	// Return absolute price x quantity, throwing if it is not representable
+	Notional OrderBook::validated_notional(Price price, Quantity quantity)
+	{
+		Notional result = 0;
+		if (!calculate_notional(price, quantity, result))
+		{
+			throw std::logic_error("Validated notional unexpectedly overflowed");
+		}
+		return result;
 	}
 }

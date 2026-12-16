@@ -4,18 +4,19 @@
 
 namespace lob
 {
-	using Price = int64_t;
-	using Quantity = uint64_t;
-	using OrderId = uint64_t;
-	using ClientId = uint64_t;
+	using Price = std::int64_t;
+	using Quantity = std::uint64_t;
+	using OrderId = std::uint64_t;
+	using ClientId = std::uint64_t;
+	using Notional = std::uint64_t;
 
-	enum class Side : uint8_t
+	enum class Side : std::uint8_t
 	{
 		Buy,
 		Sell
 	};
 
-	enum class OrderType : uint8_t
+	enum class OrderType : std::uint8_t
 	{
 		Limit,
 		Market
@@ -27,6 +28,7 @@ namespace lob
 		OrderType type;
 		Price price;
 		Quantity quantity;
+		// Keep five-field initializers associated with client 1
 		ClientId client_id = 1;
 	};
 
@@ -47,7 +49,9 @@ namespace lob
 		InvalidOrderType,
 		UnknownOrder,
 		PriceOutsideBand,
-		InvalidClient
+		InvalidClient,
+		NotionalOverflow,
+		ClientNotionalLimitExceeded
 	};
 
 	struct OrderResult
@@ -69,6 +73,8 @@ namespace lob
 		case RejectReason::UnknownOrder: return "Order not found";
 		case RejectReason::PriceOutsideBand: return "Limit price outside configured band";
 		case RejectReason::InvalidClient: return "Client ID must be positive";
+		case RejectReason::NotionalOverflow: return "Notional exceeds supported range";
+		case RejectReason::ClientNotionalLimitExceeded: return "Client notional limit exceeded";
 		}
 
 		return "Unknown rejection reason";
