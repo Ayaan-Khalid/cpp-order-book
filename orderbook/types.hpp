@@ -7,6 +7,7 @@ namespace lob
 	using Price = int64_t;
 	using Quantity = uint64_t;
 	using OrderId = uint64_t;
+	using ClientId = uint64_t;
 
 	enum class Side : uint8_t
 	{
@@ -26,6 +27,7 @@ namespace lob
 		OrderType type;
 		Price price;
 		Quantity quantity;
+		ClientId client_id = 1;
 	};
 
 	struct Trade {
@@ -44,7 +46,8 @@ namespace lob
 		InvalidSide,
 		InvalidOrderType,
 		UnknownOrder,
-		PriceOutsideBand
+		PriceOutsideBand,
+		InvalidClient
 	};
 
 	struct OrderResult
@@ -65,6 +68,7 @@ namespace lob
 		case RejectReason::InvalidOrderType: return "Invalid order type";
 		case RejectReason::UnknownOrder: return "Order not found";
 		case RejectReason::PriceOutsideBand: return "Limit price outside configured band";
+		case RejectReason::InvalidClient: return "Client ID must be positive";
 		}
 
 		return "Unknown rejection reason";

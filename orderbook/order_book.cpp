@@ -222,7 +222,13 @@ namespace lob
 			return RejectReason::InvalidOrderType;
 		}
 
-		// Validate limit-order entry prices against the inclusive configured band.
+		// Reject invalid client identities
+		if (order.client_id == 0)
+		{
+			return RejectReason::InvalidClient;
+		}
+
+		// Validate limit order entry prices against the inclusive configured band
 		if (order.type == OrderType::Limit
 			&& (order.price < min_price_ || order.price > max_price_))
 		{

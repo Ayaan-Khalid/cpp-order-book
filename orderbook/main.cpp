@@ -13,6 +13,7 @@ int main()
     lob::OrderBook book;
     book.set_price_band(9500, 10500);
     lob::OrderId next_id = 1;
+    lob::ClientId current_client = 1;
 
     while (true)
     {
@@ -46,6 +47,37 @@ int main()
             std::cout << "SELL MARKET <quantity> - Place a market sell\n";
             std::cout << "CANCEL <order_id> - Cancel an active order\n";
             std::cout << "REPLACE <order_id> <quantity> @ <price> - Replace an active order\n";
+            std::cout << "CLIENT <client_id> - Select the owner of new orders\n";
+        }
+        else if (command == "CLIENT")
+        {
+            std::string client_text;
+            std::string extra;
+
+            if (!(input >> client_text) || (input >> extra))
+            {
+                std::cout << "Usage: CLIENT <client_id>\n";
+                continue;
+            }
+
+            lob::ClientId client{};
+
+            auto result = std::from_chars(
+                client_text.data(),
+                client_text.data() + client_text.size(),
+                client
+            );
+
+            if (result.ec != std::errc{}
+                || result.ptr != client_text.data() + client_text.size()
+                || client == 0)
+            {
+                std::cout << "Client ID must be a positive whole number.\n";
+                continue;
+            }
+
+            current_client = client;
+            std::cout << "Active client: " << current_client << '\n';
         }
         else if (command == "BUY" || command == "SELL")
         {
@@ -119,7 +151,8 @@ int main()
                 side,
                 order_type,
                 price,
-                quantity
+                quantity,
+                current_client
             };
 
             const auto submission = book.add_order(order);

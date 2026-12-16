@@ -44,9 +44,10 @@ namespace
     }
 
     lob::Order limit(lob::OrderId id, lob::Side side,
-                     lob::Price price, lob::Quantity quantity = 100)
+                     lob::Price price, lob::Quantity quantity = 100,
+                     lob::ClientId client_id = 1)
     {
-        return lob::Order{id, side, lob::OrderType::Limit, price, quantity};
+        return lob::Order{id, side, lob::OrderType::Limit, price, quantity, client_id};
     }
 
     void check_empty(const lob::OrderBook& book)
@@ -1272,6 +1273,106 @@ namespace
             check_empty(book);
         }
     }
+    void test_default_client_identity()
+    {
+        lob::OrderBook book;
+        // Existing five-field initializers must still select client 1.
+        const lob::Order order{1, lob::Side::Buy, lob::OrderType::Limit, 100, 10};
+        check(order.client_id == 1, "Default owner should be client 1");
+        check_result(book.add_order(order), lob::RejectReason::None);
+        check(stored_order(book, 1).client_id == 1, "Stored copy lost default client identity");
+        check(book.cancel_order(1), "Default-client order should cancel");
+        check_empty(book);
+    }
+
+    void test_explicit_client_ownership()
+    {
+        lob::OrderBook book;
+        check_result(book.add_order(limit(1, lob::Side::Buy, 99, 10, 11)), lob::RejectReason::None);
+        check_result(book.add_order(limit(2, lob::Side::Sell, 101, 20, 22)), lob::RejectReason::None);
+        check(stored_order(book, 1).client_id == 11, "Buy owner should be client 11");
+        check(stored_order(book, 2).client_id == 22, "Sell owner should be client 22");
+        check(book.trades().empty(), "Non-crossing clients should not trade");
+        check(book.cancel_order(1) && book.cancel_order(2), "Both clients' orders should cancel");
+        check_empty(book);
+    }
+
+    void test_matching_preserves_client_ownership()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check_result(book.add_order(limit(1, opposite(side), 100, 100, 11)), lob::RejectReason::None);
+            const auto incoming = limit(2, side, 100, 40, 22);
+            check_result(book.add_order(incoming), lob::RejectReason::None);
+            check(book.trades().size() == 1, "Different clients should be able to trade");
+            check_trade(book.trades().at(0), side, 2, 1, 100, 40);
+            check(stored_order(book, 1).client_id == 11 && stored_order(book, 1).quantity == 60,
+                  "Partial fill must preserve the resting owner's identity");
+            check(incoming.client_id == 22 && incoming.quantity == 40,
+                  "Matching must preserve the caller's order and client identity");
+            check(Access::index(book).count(2) == 0, "Filled incoming order should not remain active");
+            check(book.cancel_order(1), "Owned resting remainder should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_replacement_preserves_client_ownership()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            const lob::Price original_price = side == lob::Side::Buy ? 90 : 110;
+            const lob::Price crossing_price = side == lob::Side::Buy ? 105 : 95;
+            check_result(book.add_order(limit(1, side, original_price, 100, 11)), lob::RejectReason::None);
+            check_result(book.add_order(limit(3, side, original_price, 50, 33)), lob::RejectReason::None);
+            check_result(book.replace_order(1, original_price, 80), lob::RejectReason::None);
+            check(stored_order(book, 1).client_id == 11, "Non-crossing replacement changed its owner");
+            check_result(book.add_order(limit(2, opposite(side), 100, 40, 22)), lob::RejectReason::None);
+            check_result(book.replace_order(1, crossing_price, 100), lob::RejectReason::None);
+            check(book.trades().size() == 1, "Crossing replacement should trade");
+            check_trade(book.trades().at(0), side, 1, 2, 100, 40);
+            check(stored_order(book, 1).client_id == 11 && stored_order(book, 1).quantity == 60,
+                  "Replacement remainder must belong to the original client");
+            check(stored_order(book, 3).client_id == 33 && stored_order(book, 3).quantity == 50,
+                  "Replacement changed another client's order");
+            check(book.cancel_order(1) && book.cancel_order(3), "Remaining owned orders should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_invalid_client_rejected_before_matching()
+    {
+        for (auto side : {lob::Side::Buy, lob::Side::Sell})
+        {
+            lob::OrderBook book;
+            check_result(book.add_order(limit(1, opposite(side), 100, 100, 11)), lob::RejectReason::None);
+            check_result(book.add_order(limit(2, side, 100, 40, 0)), lob::RejectReason::InvalidClient);
+            check(book.trades().empty(), "Invalid client must be rejected before trading");
+            check(Access::index(book).size() == 1, "Invalid client must not reserve an order ID");
+            check(stored_order(book, 1).quantity == 100 && stored_order(book, 1).client_id == 11,
+                  "Invalid client changed existing liquidity");
+            check_result(book.add_order(limit(2, side, 100, 40, 22)), lob::RejectReason::None);
+            check(book.trades().size() == 1, "Valid client should be able to reuse the rejected ID");
+            check_trade(book.trades().at(0), side, 2, 1, 100, 40);
+            check(book.cancel_order(1), "Resting remainder should cancel");
+            check_empty(book);
+        }
+    }
+
+    void test_order_ids_shared_across_clients()
+    {
+        lob::OrderBook book;
+        check_result(book.add_order(limit(1, lob::Side::Buy, 100, 10, 11)), lob::RejectReason::None);
+        check_result(book.add_order(limit(1, lob::Side::Sell, 100, 10, 22)), lob::RejectReason::DuplicateId);
+        check(book.trades().empty(), "Duplicate ID from another client must not trade");
+        check(stored_order(book, 1).client_id == 11, "Duplicate ID changed the original owner");
+        check(book.cancel_order(1), "Original order should cancel");
+        check_result(book.add_order(limit(1, lob::Side::Sell, 100, 10, 22)), lob::RejectReason::None);
+        check(stored_order(book, 1).client_id == 22, "Released ID should be reusable by another client");
+        check(book.cancel_order(1), "Reused order ID should cancel");
+        check_empty(book);
+    }
 }
 
 int main()
@@ -1336,7 +1437,13 @@ int main()
         {"Out-of-band replacement preserves order and priority (both sides)", test_out_of_band_replacement_preserves_order},
         {"Market order price fields bypass the entry band (both sides)", test_market_price_field_ignores_band},
         {"Runtime band updates preserve existing executable orders (both sides)", test_runtime_band_changes_preserve_existing_orders},
-        {"Single-price and signed-price bands work (both sides)", test_single_tick_and_signed_price_bands}
+        {"Single-price and signed-price bands work (both sides)", test_single_tick_and_signed_price_bands},
+        {"Existing order initializers default to client 1", test_default_client_identity},
+        {"Stored orders retain their explicit client owners", test_explicit_client_ownership},
+        {"Matching preserves client ownership (both sides)", test_matching_preserves_client_ownership},
+        {"Replacement preserves original ownership (both sides)", test_replacement_preserves_client_ownership},
+        {"Invalid client is rejected before matching (both sides)", test_invalid_client_rejected_before_matching},
+        {"Active order IDs remain unique across clients", test_order_ids_shared_across_clients}
     };
 
     int passed = 0;
